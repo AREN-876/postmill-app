@@ -19,7 +19,7 @@
 # (docker/Containerfile.render remains the separate Podman video-render worker.)
 
 # ---------- builder ----------
-FROM node:24.19.0-bookworm-slim AS builder
+FROM node:24.24.0-bookworm-slim@sha256:115c0283a4266dd3efe6c0cd3841738842d8fd66fb8b4fd2eebbaee2ff7d27b8 AS builder
 
 # Toolchain for native modules (canvas, sharp, bcrypt) compiled during install.
 RUN apt-get update && apt-get install -y --no-install-recommends \
@@ -65,7 +65,7 @@ RUN NODE_OPTIONS="--max-old-space-size=4096" pnpm run build \
 RUN CI=true pnpm prune --prod
 
 # ---------- runtime ----------
-FROM node:24.19.0-bookworm-slim AS runtime
+FROM node:24.24.0-bookworm-slim@sha256:115c0283a4266dd3efe6c0cd3841738842d8fd66fb8b4fd2eebbaee2ff7d27b8 AS runtime
 
 # build-containers.yml passes --build-arg NEXT_PUBLIC_VERSION=<git tag>. Without this
 # ARG/ENV pair Docker accepted the flag and discarded it, so the released image carried

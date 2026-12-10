@@ -37,7 +37,7 @@ jobs:
           persist-credentials: false
       - uses: actions/setup-node@v7
         with:
-          node-version: '24.19.0'
+          node-version: '24.24.0'
       - name: Rehearse historical 44-to-61 Prisma migration on a restored clone
         env:
           EDX_44_51_CI: '1'
