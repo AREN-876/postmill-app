@@ -210,8 +210,11 @@ interruption; this is not a zero-downtime deployment.
 
 Previous reference/image ID is recorded durably. Failed/interrupted updates keep
 pending.json and block another forward update. After inspecting the failure,
-postmill-rollback restores the previous pinned image and waits for health, including
-when the failed container stopped. It does not automatically downgrade a changed
+postmill-rollback restores the previous pinned image and waits for health. A stopped
+container requires the matching `pending.json` from the interrupted update. If the
+helper refused the forward update before writing `pending.json`, keep writes blocked
+and recover the exact recorded maintenance baseline through the separate recovery
+plan. The updater does not automatically downgrade a changed
 DB, restore data or authorize cross-schema rollback. No destructive cleanup is
 performed. Keep disk space for at least current + candidate + rollback images;
 4 GB RAM/2 CPU VPS performs pulls/startup only, with no compilation. Avoid running

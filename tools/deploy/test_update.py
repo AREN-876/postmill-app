@@ -290,6 +290,27 @@ class UpdateTests(unittest.TestCase):
         self.assertFalse(pending.exists())
         self.assertEqual(self.up.override.read_text(), u.overlay(OLD))
 
+    def test_stopped_rollback_refuses_historical_record_without_pending_update(self):
+        self.up.apply(SHA)
+        self.docker.stop_for_maintenance()
+        previous = self.up.state/'previous.json'
+        record = json.loads(previous.read_text())
+        self.assertEqual(self.docker.current['Image'], record['target_id'])
+        for maintenance in (False, True):
+            with self.subTest(prior_maintenance=maintenance):
+                if maintenance:
+                    record['maintenance'] = True
+                previous.write_text(json.dumps(record))
+                with self.assertRaisesRegex(u.Refused, 'does not match the expected registry digest'):
+                    self.up.apply(SHA, expected_digest='sha256:' + '3' * 64, stopped_container=CONTAINER_ID)
+                self.docker.calls.clear()
+                with self.assertRaisesRegex(u.Refused, 'Stopped Postmill has no pending update'):
+                    self.up.apply(None, rollback=True)
+                self.assertEqual(self.docker.calls, [('compose', 'version', '--short'), ('inspect', u.CONTAINER)])
+                self.assertFalse((self.up.state/'pending.json').exists())
+                self.assertEqual(json.loads(previous.read_text()), record)
+                self.assertEqual(self.up.override.read_text(), u.overlay(NEW))
+
     def test_update_and_rollback_first_official_digest(self):
         self.up.apply(SHA)
         self.assertIn(NEW, self.up.override.read_text())
