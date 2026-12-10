@@ -180,6 +180,23 @@ those declarations in existing Compose files, rather than silently dropping them
 It modifies only compose.image.yaml and its private state directory; it never
 edits .env, certificates, keys or the first three files.
 
+For an approved immutable release, pass `--expected-digest sha256:<64 lowercase hex characters>`
+along with the full Git SHA. The helper pulls that digest directly and checks it against the
+image metadata before writing the recovery record or Compose override. The Git SHA still binds
+the image revision label.
+
+For an approved maintenance window, record the running Postmill container's full ID. Block new
+writes and drain active requests, jobs and other writers. Stop the declared Editorial bridge, if
+present, and then Postmill while keeping their containers. Keep ingress and queued work fenced
+until the cutover or recovery is verified. Account for application startup writes in the recovery
+plan. Once any separately approved backup and DB preparation is complete, pass
+`--stopped-container FULL_CONTAINER_ID` together with
+`--expected-digest` and the full Git SHA. Keep exclusive control of the Compose project during
+this operation. The helper requires a cleanly exited container with the recorded ID, the declared
+environment and mounts, and matching persisted Docker network names and IDs. A declared bridge
+must also be stopped and bound to that Postmill container in its Docker configuration. Successful
+startup still requires the live health and bridge namespace checks below.
+
 Deployment runs exactly a single-service `compose up -d --no-deps --no-build
 --pull never --wait --wait-timeout 300 postmill`. POSTMILL_WAIT_TIMEOUT can be
 set to 1..1800 seconds; POSTMILL_DIR defaults to /opt/postmill. Root invocations
@@ -193,21 +210,30 @@ interruption; this is not a zero-downtime deployment.
 
 Previous reference/image ID is recorded durably. Failed/interrupted updates keep
 pending.json and block another forward update. After inspecting the failure,
-postmill-rollback restores the previous pinned image and waits for health, including
-when the failed container stopped. It does not automatically downgrade a changed
+postmill-rollback restores the previous pinned image and waits for health. A stopped
+container requires the matching `pending.json` from the interrupted update. If the
+helper refused the forward update before writing `pending.json`, keep writes blocked
+and recover the exact recorded maintenance baseline through the separate recovery
+plan. The updater does not automatically downgrade a changed
 DB, restore data or authorize cross-schema rollback. No destructive cleanup is
 performed. Keep disk space for at least current + candidate + rollback images;
 4 GB RAM/2 CPU VPS performs pulls/startup only, with no compilation. Avoid running
 unrelated resource-heavy jobs during restart; monitor memory and available disk.
 
+For a maintenance rollback, `--reviewed-schema` is required even if replacement never occurred.
+It records separate approval of the rollback image and prepared database state. If compatibility
+with the upgraded database is unconfirmed, keep writes blocked and use the separately approved
+restore plan before resuming the earlier image.
+
 ## Validation record and remaining limits
 
 - `actionlint` validates the new workflow and upstream job guard.
 - `bash -n` validates smoke script and rollback wrapper.
-- 13 offline tests cover image-only update/rollback, interrupted operations,
-  health failures, schema gate, concurrent lock, foreign state, runtime drift,
-  non-target restart detection, secret-safe failures and a real Docker Compose
-  four-file merge preserving gpt2giga, certificate, networks and named volumes.
+- Updater tests cover image-only update/rollback, interrupted operations,
+  digest pinning, stopped maintenance, health failures, schema gate, concurrent
+  lock, foreign state, runtime drift, non-target restart detection and secret-safe
+  failures. With Docker Compose installed, they also check the four-file merge
+  preserves gpt2giga, the certificate, networks and named volumes.
 - The full image build/boot/publish must still complete green on GitHub Runner.
   No image is represented here as successfully built merely because YAML passed.
 - Previous local build verification found mismatched installed Sentry transport
