@@ -72,11 +72,12 @@ def schema_manifest(image):
                           '--cap-drop=ALL', '--security-opt=no-new-privileges',
                           '--entrypoint', 'node', image, '-e', MANIFEST_JS))
 
-def schema_check(old, new, reviewed):
+def schema_check(old, new, reviewed, require_review=False):
     fingerprint = hashlib.sha256(json.dumps(new, sort_keys=True).encode()).hexdigest()
-    if old != new and reviewed != fingerprint:
+    if (require_review or old != new) and reviewed != fingerprint:
         changed = sorted(k for k in old.keys() | new.keys() if old.get(k) != new.get(k))
-        raise Refused('Schema/migrations differ; no container was replaced. Review DB compatibility, backups and migration plan separately. '
+        reason = 'Maintenance rollback requires DB compatibility review' if require_review else 'Schema/migrations differ'
+        raise Refused(reason + '; no container was replaced. Review DB compatibility, backups and migration plan separately. '
                       'After explicit approval and DB preparation, target acknowledgement is --reviewed-schema ' + fingerprint +
                       '\nChanged files: ' + ', '.join(changed))
 
@@ -92,8 +93,10 @@ def managed_runtime(config, container, check_networks=True, service_name='postmi
     service = config['services'][service_name]
     # Manual docker network connect/mount/env mutations would be lost on recreate.
     expected = {config['networks'][key]['name'] for key in service.get('networks', {})}
-    if check_networks and expected != set(container['NetworkSettings']['Networks']):
-        raise Refused('Running networks differ from Compose. Declare existing connections in the first three files before updating.')
+    if check_networks:
+        networks = (container.get('NetworkSettings') or {}).get('Networks')
+        if networks is None or expected != set(networks):
+            raise Refused('Container networks differ from Compose. Declare existing connections in the first three files before updating.')
     actual_env = dict(item.split('=', 1) for item in container['Config'].get('Env', []) if '=' in item)
     if any(str(value if value is not None else '') != actual_env.get(key, '')
            for key, value in service.get('environment', {}).items()):
@@ -135,7 +138,7 @@ def other_services(include_bridge=True):
             for c in project_containers() if service_label(c) not in excluded}
 
 
-def bridge_plan(config, current, saved_image=None):
+def bridge_plan(config, saved_image=None):
     services = config['services']
     if any(name != BRIDGE_SERVICE and svc.get('network_mode') == 'service:postmill'
            for name, svc in services.items()):
@@ -145,7 +148,7 @@ def bridge_plan(config, current, saved_image=None):
     if declared is None:
         if peers or saved_image:
             raise Refused('Editorial bridge is not declared in managed Compose files.')
-        return None
+        return None, None
     if (declared.get('network_mode') != 'service:postmill' or declared.get('ports')
             or declared.get('privileged') or not declared.get('image') or len(peers) > 1):
         raise Refused('Unsafe or ambiguous Editorial bridge Compose configuration.')
@@ -155,7 +158,7 @@ def bridge_plan(config, current, saved_image=None):
     if not peers:
         if not saved_image:
             raise Refused('Declared Editorial bridge is missing; reconcile it before updating.')
-        return image
+        return image, None
     peer = peers[0]
     if (peer.get('Name') != '/' + BRIDGE_CONTAINER or peer['Image'] != image
             or peer['Config'].get('Labels', {}).get('com.docker.compose.project') != PROJECT
@@ -164,7 +167,45 @@ def bridge_plan(config, current, saved_image=None):
             or not peer['HostConfig'].get('NetworkMode', '').startswith('container:')):
         raise Refused('Editorial bridge runtime identity/image differs from managed Compose.')
     managed_runtime(config, peer, check_networks=False, service_name=BRIDGE_SERVICE)
-    return image
+    return image, peer
+
+
+def bridge_network_modes(app):
+    return ('container:' + app['Id'], 'container:' + app['Id'][:12], 'container:' + CONTAINER)
+
+
+def stopped_identity(container, exit_codes):
+    state = container['State']
+    if (state.get('Status') != 'exited' or state.get('Pid') != 0
+            or any(state.get(field) is not False for field in ('Running', 'Paused', 'Restarting', 'OOMKilled', 'Dead'))
+            or state.get('Error') != '' or state.get('ExitCode') not in exit_codes
+            or not state.get('StartedAt') or not state.get('FinishedAt') or 'RestartCount' not in container):
+        raise Refused('Maintenance requires the declared container to have stopped cleanly.')
+    return container['Id'], container['Image'], state['StartedAt'], state['FinishedAt'], container['RestartCount']
+
+
+def stopped_runtime(config, app, expected_id, bridge):
+    if app['Id'] != expected_id:
+        raise Refused('Stopped Postmill container ID does not match the maintenance baseline.')
+    app_identity = stopped_identity(app, (0,))
+    managed_runtime(config, app)
+    # Docker retains network names and IDs after releasing the live endpoints on stop.
+    # Require the saved attachment to still refer to the same local Docker network.
+    networks = app['NetworkSettings']['Networks']
+    ids = {name: (endpoint or {}).get('NetworkID') for name, endpoint in networks.items()}
+    if not ids or any(not re.fullmatch('[0-9a-f]{64}', value or '') for value in ids.values()):
+        raise Refused('Stopped Postmill network identity is unavailable.')
+    actual = json.loads(run('network', 'inspect', *sorted(ids)))
+    if (len(actual) != len(ids) or {n['Name']: n['Id'] for n in actual} != ids
+            or any(app['Id'] in (n.get('Containers') or {}) for n in actual)
+            or any(endpoint.get('EndpointID') != '' for endpoint in networks.values())):
+        raise Refused('Stopped Postmill networks differ from their recorded attachment.')
+    bridge_identity = None
+    if bridge:
+        if bridge['HostConfig']['NetworkMode'] not in bridge_network_modes(app):
+            raise Refused('Stopped Editorial bridge is not bound to the maintenance Postmill container.')
+        bridge_identity = stopped_identity(bridge, (0, 143))
+    return app_identity, ids, bridge_identity
 
 
 def verify_bridge(config, app, expected_image, timeout):
@@ -173,8 +214,7 @@ def verify_bridge(config, app, expected_image, timeout):
             or peer['Config'].get('Labels', {}).get('com.docker.compose.project') != PROJECT
             or peer['Image'] != expected_image or not peer['State']['Running']
             or peer['HostConfig'].get('Privileged') or peer['HostConfig'].get('PortBindings')
-            or peer['HostConfig'].get('NetworkMode') not in
-               ('container:' + app['Id'], 'container:' + app['Id'][:12], 'container:' + CONTAINER)):
+            or peer['HostConfig'].get('NetworkMode') not in bridge_network_modes(app)):
         raise Refused('Editorial bridge is not bound to the current Postmill container.')
     managed_runtime(config, peer, check_networks=False, service_name=BRIDGE_SERVICE)
     # A container name alone cannot establish kernel namespace identity.
@@ -217,7 +257,11 @@ class Updater:
             raise Refused('Unexpected container project/service labels.')
         return value
 
-    def apply(self, tag, rollback=False, reviewed=None, timeout=300):
+    def apply(self, tag, rollback=False, reviewed=None, timeout=300, *, expected_digest=None, stopped_container=None):
+        if expected_digest is not None and (rollback or not re.fullmatch('sha256:[0-9a-f]{64}', expected_digest)):
+            raise Refused('Expected a lowercase sha256 image digest on a forward update.')
+        if stopped_container is not None and (not expected_digest or not re.fullmatch('[0-9a-f]{64}', stopped_container)):
+            raise Refused('Maintenance requires a full stopped Postmill container ID and --expected-digest.')
         for file in FILES[:3]:
             if not (self.root / file).is_file():
                 raise Refused('Missing Compose file: ' + file)
@@ -230,12 +274,16 @@ class Updater:
         if was_pending and not rollback:
             raise Refused('Interrupted/failed update recorded. Inspect state and use postmill-rollback first.')
         current = self.container()
-        if not current['State']['Running'] and not rollback:
+        if not current['State']['Running'] and not rollback and not stopped_container:
             raise Refused('Current container is not running; recover it manually before updating.')
         base = json.loads(self.compose('config', '--format', 'json', base=True))
         if self.override.exists():
             assert_overlay_only(base, json.loads(self.compose('config', '--format', 'json')))
-        managed_runtime(base, current, check_networks=current['State']['Running'])
+        if stopped_container:
+            bridge_image, bridge = bridge_plan(base)
+            maintenance = stopped_runtime(base, current, stopped_container, bridge)
+        else:
+            managed_runtime(base, current, check_networks=current['State']['Running'])
         previous_ref = pinned_current(current)
         saved = None
         if rollback:
@@ -258,27 +306,39 @@ class Updater:
         else:
             if not re.fullmatch('[0-9a-f]{40}', tag or ''):
                 raise Refused('Expected a full lowercase 40-character Git SHA tag, not latest or an arbitrary image.')
-            requested = REPOSITORY + ':' + tag
+            requested = REPOSITORY + ('@' + expected_digest if expected_digest else ':' + tag)
             run('pull', requested)
             target_info = json.loads(run('image', 'inspect', requested))[0]
             labels = target_info['Config'].get('Labels', {}) or {}
             if (labels.get('org.opencontainers.image.revision') != tag or
                     labels.get('org.opencontainers.image.source') != 'https://github.com/AREN-876/postmill-app'):
                 raise Refused('Image source/revision labels do not match this fork/SHA.')
-            target = next((r for r in target_info.get('RepoDigests', []) if r.startswith(REPOSITORY + '@sha256:')), None)
-            if not target:
-                raise Refused('No registry digest for the requested fork image.')
+            digests = target_info.get('RepoDigests') or []
+            if expected_digest:
+                if requested not in digests:
+                    raise Refused('Pulled image does not match the expected registry digest.')
+                target = requested
+            else:
+                target = next((r for r in digests if r.startswith(REPOSITORY + '@sha256:')), None)
+                if not target:
+                    raise Refused('No registry digest for the requested fork image.')
         if target_info['Architecture'] != 'amd64' or target_info['Os'] != 'linux':
             raise Refused('Target must be linux/amd64.')
-        bridge_image = bridge_plan(base, current, saved.get('bridge_image') if was_pending and saved else None)
+        if not stopped_container:
+            bridge_image, _ = bridge_plan(base, saved.get('bridge_image') if was_pending and saved else None)
         if target_info['Id'] == current['Image'] and not was_pending:
+            if stopped_container:
+                raise Refused('Maintenance update requires a different target image.')
+            if expected_digest and current['Config']['Image'] != target:
+                raise Refused('Current image ID matches, but the container is not pinned to the expected digest.')
             if current['State'].get('Health', {}).get('Status') != 'healthy':
                 raise Refused('Requested image is already present but unhealthy.')
             if bridge_image:
                 verify_bridge(base, current, bridge_image, timeout)
             print('Already running the requested image. Nothing changed.')
             return
-        schema_check(schema_manifest(current['Image']), schema_manifest(target_info['Id']), reviewed)
+        schema_check(schema_manifest(current['Image']), schema_manifest(target_info['Id']), reviewed,
+                     require_review=bool(saved and saved.get('maintenance')))
         # Validate the proposed four-file merge before touching the real override.
         fd, candidate = tempfile.mkstemp(dir=self.root, prefix='.compose-image-')
         try:
@@ -290,21 +350,34 @@ class Updater:
                 raise Refused('Candidate image was not selected by Compose.')
         finally:
             os.unlink(candidate)
+        if stopped_container:
+            if json.loads(self.compose('config', '--format', 'json', base=True)) != base:
+                raise Refused('Compose configuration changed during maintenance validation.')
+            if self.override.exists():
+                assert_overlay_only(base, json.loads(self.compose('config', '--format', 'json')))
+            latest_bridge_image, latest_bridge = bridge_plan(base)
+            if (latest_bridge_image != bridge_image
+                    or stopped_runtime(base, self.container(), stopped_container, latest_bridge) != maintenance):
+                raise Refused('Stopped Postmill or bridge identity changed during maintenance validation.')
         others = other_services(include_bridge=not bridge_image)
         record = {'old_ref': previous_ref, 'old_id': current['Image'], 'target_ref': target, 'target_id': target_info['Id'], 'bridge_image': bridge_image}
+        if stopped_container or (saved and saved.get('maintenance')):
+            record['maintenance'] = True
         # A rollback of an interrupted update retains the original recovery target
         # until it succeeds, even if the process crashes again.
         if not (rollback and pending_file.exists()):
             atomic(pending_file, json.dumps(record))
         atomic(self.override, overlay(target))
         try:
-            if bridge_image:
+            if bridge_image and not stopped_container:
                 self.compose('stop', '--timeout', '10', BRIDGE_SERVICE)
             self.compose('up', '-d', '--no-deps', '--no-build', '--pull', 'never',
                          '--wait', '--wait-timeout', str(timeout), 'postmill')
             fresh = self.container()
             if fresh['Image'] != target_info['Id'] or fresh['State'].get('Health', {}).get('Status') != 'healthy':
                 raise Refused('Target image is not healthy.')
+            if expected_digest and fresh['Config']['Image'] != target:
+                raise Refused('Target container is not pinned to the expected registry digest.')
             managed_runtime(merged, fresh)
             run('exec', CONTAINER, 'curl', '-fsS', '--max-time', '10', 'http://127.0.0.1:5000/api/health/ready')
             run('exec', CONTAINER, 'curl', '-fsS', '--max-time', '10', 'http://127.0.0.1:5000/auth/login')
@@ -327,6 +400,8 @@ def main():
     parser.add_argument('tag', nargs='?')
     parser.add_argument('--rollback', action='store_true')
     parser.add_argument('--reviewed-schema', help='Exact target manifest hash after separately approved DB compatibility review/preparation')
+    parser.add_argument('--expected-digest', help='Pull and verify this exact sha256 registry digest for the supplied Git SHA')
+    parser.add_argument('--stopped-container', help='Full ID of the deliberately stopped Postmill container in a maintenance window')
     args = parser.parse_args()
     if args.rollback == bool(args.tag):
         parser.error('Supply a SHA tag or --rollback, not both.')
@@ -339,7 +414,8 @@ def main():
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError:
             raise Refused('Another updater/rollback is running.')
-        updater.apply(args.tag, args.rollback, args.reviewed_schema, timeout)
+        updater.apply(args.tag, args.rollback, args.reviewed_schema, timeout,
+                      expected_digest=args.expected_digest, stopped_container=args.stopped_container)
 
 if __name__ == '__main__':
     try:
