@@ -126,6 +126,7 @@ export class EditorialReleaseService {
     if (!record(ctx) || ctx.status!=='idle' || !isDeepStrictEqual(ctx.state,state) ||
         ctx.publishable!==false || ctx.dispatch_authorized!==false ||
         !record(ctx.scope) || ctx.scope.org_id!==org || ctx.scope.is_test!==true ||
+        typeof ctx.scope.integration_id!=='string' ||
         !(matchesEditorialRealImageBinding(ctx.scope) || (
           org==='org-modes' && ctx.scope.profile_ref==='review-ci@v77' &&
           ctx.scope.integration_id==='mock-review-image-automatic' &&
