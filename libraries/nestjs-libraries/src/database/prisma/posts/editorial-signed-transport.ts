@@ -1,3 +1,4 @@
+import { editorialRealImageScope, matchesEditorialRealImageBinding } from './editorial-real-image-scope';
 import { createHash, createHmac, randomBytes, timingSafeEqual } from 'node:crypto';
 import { fetch as undiciFetch, type RequestInit as UndiciRequestInit } from 'undici';
 
@@ -302,9 +303,10 @@ export async function signedEditorialLiveReviewRequest(
 ): Promise<EditorialWireResponse> {
   const peer=editorialWireConfig(config);
   editorialPending(pending,peer.orgId,pending.task_id);
-  if (config.allowLiveImageReview !== true || peer.orgId !== 'org-modes' ||
-      !record(pending.event.binding) || typeof pending.event.binding.integration_id !== 'string' ||
-      !pending.event.binding.integration_id.startsWith('mock-review-') ||
+  if (config.allowLiveImageReview !== true || !record(pending.event.binding) ||
+      !((peer.orgId === 'org-modes' && typeof pending.event.binding.integration_id === 'string' &&
+        pending.event.binding.integration_id.startsWith('mock-review-')) ||
+        matchesEditorialRealImageBinding(pending.event.binding)) ||
       !artifactRef(pending.event.image) ||
       !['approve_text','request_text_changes','reject','request_image','request_image_changes','confirm_image_reuse','approve_final'].includes(pending.event.action as string) ||
       !exact(pin,['plan_id','native_file_id','asset_sha256']) ||
@@ -356,7 +358,8 @@ export async function signedEditorialLiveRevisionLookup(
   fetcher: typeof editorialLoopbackFetch = editorialLoopbackFetch,
   nowMs = Date.now(), nonce = randomBytes(16).toString('hex'),
 ): Promise<EditorialRevisionProof | null> {
-  if (config.allowLiveImageReview!==true || config.orgId!=='org-modes' ||
+  if (config.allowLiveImageReview!==true ||
+      (config.orgId!=='org-modes' && config.orgId!==editorialRealImageScope()?.org_id) ||
       !exact(pin,['plan_id','native_file_id','asset_sha256']) ||
       typeof pin.plan_id!=='string' || !UUID.test(pin.plan_id) ||
       typeof pin.native_file_id!=='string' || !UUID.test(pin.native_file_id) ||
@@ -403,7 +406,8 @@ async function revisionLookup(request: EditorialRevisionRequest, config: Editori
         !artifactRef(p.state.image) || p.state.image_compatible!==false)) ||
       (p.state.image_mode !== 'disabled' && !((pin!==null || config.allowMockImageReview === true) && request.org_id === 'org-modes' &&
         typeof p.install_event.binding.integration_id === 'string' && p.install_event.binding.integration_id.startsWith('mock-review-') &&
-        ['automatic','manual','after_text_approval'].includes(p.state.image_mode as string))) || p.state.text_status !== 'pending' ||
+        ['automatic','manual','after_text_approval'].includes(p.state.image_mode as string)) &&
+        !matchesEditorialRealImageBinding(p.install_event.binding,undefined,p.state.image_mode)) || p.state.text_status !== 'pending' ||
       p.state.final_approved !== false || p.state.rejected !== false) {
     throw new EditorialTransportError();
   }
@@ -655,12 +659,14 @@ export async function checkEditorialLivePreview(request: EditorialMockImageReque
   nowMs=Date.now(), nonce=randomBytes(16).toString('hex')):Promise<boolean> {
   const peer=editorialWireConfig(config);
   if (config.allowLiveImageReview!==true || config.allowLiveImagePreview!==true ||
-      peer.orgId!=='org-modes' || !exact(request,['org_id','task_id','channel_id','state']) ||
+      !exact(request,['org_id','task_id','channel_id','state']) ||
       request.org_id!==peer.orgId || !validInt64(request.task_id) || !validInt64(request.channel_id) ||
       !exact(request.state,STATE_KEYS) || !exact(request.state.binding,BINDING_KEYS) ||
       request.state.binding.org_id!==request.org_id || request.state.binding.task_id!==request.task_id ||
-      request.state.binding.is_test!==true || typeof request.state.binding.integration_id!=='string' ||
-      !request.state.binding.integration_id.startsWith('mock-review-') ||
+      request.state.binding.is_test!==true ||
+      !((peer.orgId==='org-modes' && typeof request.state.binding.integration_id==='string' &&
+        request.state.binding.integration_id.startsWith('mock-review-')) ||
+        matchesEditorialRealImageBinding(request.state.binding,request.channel_id,request.state.image_mode)) ||
       !artifactRef(request.state.image) || request.state.rejected!==false ||
       request.state.publishable!==false || request.state.dispatch_authorized!==false ||
       !exact(pin,['plan_id','native_file_id','asset_sha256']) ||

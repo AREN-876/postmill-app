@@ -1,3 +1,4 @@
+import { matchesEditorialRealImageBinding } from './editorial-real-image-scope';
 import { Inject, Injectable } from '@nestjs/common';
 import { PostsRepository } from './posts.repository';
 import { validateEditorialArtifact, type EditorialScope } from './editorial-ingress';
@@ -21,7 +22,8 @@ function pendingRoute(raw: unknown, config: EditorialWireConfig, task: string) {
   const pending=editorialPending(event,config.orgId,task);
   if (Object.hasOwn(raw,'native_pin')) {
     const uuid=/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
-    if (config.allowLiveImageReview!==true || config.orgId!=='org-modes' ||
+    if (config.allowLiveImageReview!==true ||
+        (config.orgId!=='org-modes' && !matchesEditorialRealImageBinding(pending.event.binding)) ||
         !pin || typeof pin!=='object' || Array.isArray(pin) ||
         Object.keys(pin).length!==3) throw new EditorialTransportError();
     const p=pin as Record<string,unknown>;
@@ -55,10 +57,13 @@ export class EditorialDeliveryService {
     fetcher: typeof editorialLoopbackFetch = editorialLoopbackFetch,
     pin: EditorialLiveReviewPin|null = null) {
     const peer = editorialWireConfig(config);
-    if (scope.org_id !== peer.orgId || scope.is_test !== true ||
-        (pin!==null && (config.allowLiveImageReview!==true || scope.org_id!=='org-modes' || scope.image_mode==='disabled')) ||
-        (scope.image_mode !== 'disabled' && !((pin!==null || config.allowMockImageReview === true) && scope.org_id === 'org-modes' &&
-          scope.integration_id.startsWith('mock-review-') && ['automatic','manual','after_text_approval'].includes(scope.image_mode))) || target !== 'max:-73052031470103') {
+    const real = matchesEditorialRealImageBinding(scope);
+    const fixture = scope.org_id === 'org-modes' && scope.integration_id.startsWith('mock-review-') &&
+      ['automatic','manual','after_text_approval'].includes(scope.image_mode);
+    if (scope.org_id !== peer.orgId || scope.is_test !== true || target !== 'max:-73052031470103' ||
+        (pin !== null && (config.allowLiveImageReview !== true || (!real && !fixture))) ||
+        (scope.image_mode !== 'disabled' && !real &&
+          !(fixture && (pin !== null || config.allowMockImageReview === true)))) {
       throw new EditorialTransportError();
     }
     const request={org_id:scope.org_id,task_id:task,event_id:eventId,payload_sha256:digest};
@@ -93,6 +98,11 @@ export class EditorialDeliveryService {
     }
     const raw = await this.posts.readPendingEditorialDelivery(scope, task, target);
     if (raw === null) return { status: 'no_pending' as const };
+    return this.lookupPending(scope, task, target, config, fetcher, raw);
+  }
+
+  private async lookupPending(scope: EditorialScope, task: string, target: string,
+    config: EditorialWireConfig, fetcher: typeof editorialLoopbackFetch, raw: unknown) {
     const {pending,pin}=pendingRoute(raw,config,task);
     const remote=await send(pending,pin,config,'lookup',fetcher);
     if (remote.found !== true || remote.outcome === null) {
@@ -114,8 +124,18 @@ export class EditorialDeliveryService {
     if (scope.org_id !== peer.orgId || scope.is_test !== true) {
       throw new EditorialTransportError();
     }
+    const realStillEnabled = () => scope.image_mode !== 'after_text_approval' ||
+      (scope.org_id === 'org-modes' && scope.integration_id.startsWith('mock-review-')) ||
+      matchesEditorialRealImageBinding(scope);
     const raw = await this.posts.readPendingEditorialDelivery(scope, task, target);
     if (raw === null) return { status: 'no_pending' as const, operation: 'none' as const };
+    if (!realStillEnabled()) {
+      // The legacy, unpinned event can be reconciled after deactivation by
+      // its original ID and hash. Neither reservation path may run.
+      if (typeof raw === 'object' && !Object.hasOwn(raw, 'native_pin'))
+        return { ...await this.lookupPending(scope, task, target, config, fetcher, raw), operation: 'lookup' as const };
+      return { status: 'unknown' as const, operation: 'none' as const };
+    }
     const {pending,pin}=pendingRoute(raw,config,task);
 
     // Prisma's standalone query commits the SQL reservation before HTTP.
@@ -140,9 +160,16 @@ export class EditorialDeliveryService {
       throw new EditorialTransportError();
     }
 
+    if (operation === 'submit' && !realStillEnabled()) {
+      if (!freshPin) return { ...await this.lookupPending(scope, task, target, config, fetcher, current),
+        operation: 'lookup' as const };
+      return { status: 'unknown' as const, operation: 'none' as const };
+    }
     let remote=await send(fresh,freshPin,config,operation,fetcher);
     if (operation === 'lookup' && remote.found === false && remote.outcome === null) {
-      if (pin || config.allowMissingRecovery !== true || target !== 'max:-73052031470103') {
+      if (pin || (scope.image_mode === 'after_text_approval' &&
+          !(scope.org_id === 'org-modes' && scope.integration_id.startsWith('mock-review-'))) ||
+          config.allowMissingRecovery !== true || target !== 'max:-73052031470103') {
         return { status: 'unknown' as const, operation };
       }
       // The SQL claim is committed before HTTP. A refused/exhausted/ambiguous

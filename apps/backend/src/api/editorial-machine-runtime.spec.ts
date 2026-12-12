@@ -1,4 +1,5 @@
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
+import { matchesEditorialRealImageBinding } from '@postmill-ai/nestjs-libraries/database/prisma/posts/editorial-real-image-scope';
 import { EDITORIAL_TEST_MAX_TARGET, editorialReleaseConfig } from './editorial-session-runtime';
 import { editorialMachineConfig, editorialMachineRoutesEnabled } from './editorial-machine-runtime';
 
@@ -44,6 +45,40 @@ describe('Editorial 13 — machine ingress default-off test-channel gate', () =>
       expect(editorialMachineConfig(env, Date.UTC(2026, 10, 22))).toBeNull();
       expect(editorialMachineRoutesEnabled(env)).toBe(false);
     }
+  });
+
+  it('opens only the configured channel-4 after-text machine scope', () => {
+    const real = { ...valid, EDITORIAL_TEST_IMAGE_MODE: 'after_text_approval',
+      EDITORIAL_TEST_REAL_IMAGE_ENABLED: 'true', EDITORIAL_TEST_SESSION_ENABLED: 'true' };
+    const now = Date.UTC(2026, 11, 12);
+    expect(editorialMachineConfig(real, now)?.credential).toMatchObject({
+      org_id: valid.EDITORIAL_TEST_ORG_ID, integration_id: valid.EDITORIAL_TEST_INTEGRATION_ID,
+      campaign_id: valid.EDITORIAL_TEST_CAMPAIGN_ID, profile_ref: valid.EDITORIAL_TEST_PROFILE_REF,
+      channel_id: '4', image_mode: 'after_text_approval', is_test: true,
+    });
+    for (const drift of [
+      { EDITORIAL_TEST_REAL_IMAGE_ENABLED: 'false' }, { EDITORIAL_TEST_SESSION_ENABLED: 'false' },
+      { EDITORIAL_TEST_CHANNEL_ID: '5' }, { EDITORIAL_TEST_INTEGRATION_ID: 'mock-review-fake' },
+      { EDITORIAL_TEST_MAX_TARGET: 'max:1' }, { EDITORIAL_TEST_IMAGE_MODE: 'automatic' },
+    ]) expect(editorialMachineConfig({ ...real, ...drift }, now)).toBeNull();
+    expect(editorialMachineConfig(valid, now)?.credential).toMatchObject({ image_mode: 'disabled' });
+  });
+
+  it('denies the pre-image scope when disabled or when any exact binding field drifts', () => {
+    const real = { ...valid, EDITORIAL_TEST_IMAGE_MODE: 'after_text_approval',
+      EDITORIAL_TEST_REAL_IMAGE_ENABLED: 'true', EDITORIAL_TEST_SESSION_ENABLED: 'true' };
+    const scope = editorialMachineConfig(real)?.credential;
+    expect(scope).toBeDefined();
+    for (const [key, value] of Object.entries(real)) vi.stubEnv(key, value);
+    try {
+      expect(matchesEditorialRealImageBinding(scope)).toBe(true);
+      for (const [key, value] of Object.entries({
+        org_id: 'wrong', integration_id: 'wrong', campaign_id: 'wrong',
+        profile_ref: 'wrong@v1', channel_id: '5', image_mode: 'automatic', is_test: false,
+      })) expect(matchesEditorialRealImageBinding({ ...scope, [key]: value })).toBe(false);
+      vi.stubEnv('EDITORIAL_TEST_REAL_IMAGE_ENABLED', 'false');
+      expect(matchesEditorialRealImageBinding(scope)).toBe(false);
+    } finally { vi.unstubAllEnvs(); }
   });
 
   it('binds only the exact test org, integration, campaign and channel', () => {

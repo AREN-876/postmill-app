@@ -11,13 +11,14 @@ export type EditorialReleaseCommand = {
 };
 export type ReleasePreview = {
   ready: boolean;
-  status: 'not_finally_approved' | 'available' | 'already_released';
+  status: 'not_finally_approved' | 'available' | 'already_released' | 'no_slot';
   next_slot?: {
     integrationId: string;
     publishAt: string;
     localTime: string;
     timezone: 'Europe/Moscow';
   };
+  allowed_actions?: ['queue'];
   release_post_id?: string;
   publish_at?: string;
 };
@@ -54,7 +55,9 @@ export function canOfferEditorialRelease(snapshot: EditorialReviewSnapshot): boo
   return snapshot.review_acknowledged === true &&
     snapshot.review?.status === 'idle' &&
     state?.final_approved === true && state?.rejected === false &&
-    state?.image_mode === 'disabled' &&
+    (state?.image_mode === 'disabled' ||
+      (state?.image_mode === 'after_text_approval' && snapshot.live_image_preview_enabled === true &&
+        state.image != null && state.image_compatible === true)) &&
     state?.text_status === 'approved' &&
     snapshot.content?.parts?.length === 3 &&
     snapshot.publishable === false &&
@@ -69,7 +72,14 @@ export function editorialReleaseClient(fetcher: Fetcher) {
       if (!res.ok) throw new Error('editorial_release_preview_unavailable');
       const x: unknown = await res.json();
       if (!record(x) || typeof x.ready !== 'boolean' ||
-          !['not_finally_approved', 'available', 'already_released'].includes(String(x.status))) {
+          !['not_finally_approved', 'available', 'already_released', 'no_slot'].includes(String(x.status))) {
+        throw new Error('editorial_release_preview_untrusted');
+      }
+      if (x.allowed_actions !== undefined &&
+          (!Array.isArray(x.allowed_actions) || x.allowed_actions.length !== 1 || x.allowed_actions[0] !== 'queue')) {
+        throw new Error('editorial_release_preview_untrusted');
+      }
+      if (x.status === 'no_slot' && (x.ready !== false || x.allowed_actions === undefined)) {
         throw new Error('editorial_release_preview_untrusted');
       }
       if (x.status === 'available') {

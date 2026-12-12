@@ -1,3 +1,4 @@
+import { editorialRealImageScope, matchesEditorialRealImageBinding } from '@postmill-ai/nestjs-libraries/database/prisma/posts/editorial-real-image-scope';
 import { Injectable } from '@nestjs/common';
 import { readFileSync } from 'node:fs';
 import { PostsRepository } from '@postmill-ai/nestjs-libraries/database/prisma/posts/posts.repository';
@@ -40,7 +41,7 @@ function runtime() {
     orgId: gate.orgId,
     requestKeyHex, responseKeyHex,
     allowMissingRecovery: process.env.EDITORIAL_TEST_RECOVERY_ENABLED === 'true',
-    ...(gate.orgId==='org-modes' && process.env.EDITORIAL_TEST_LIVE_IMAGE_IMPORT_ENABLED==='true' &&
+    ...((gate.orgId==='org-modes' || gate.orgId===editorialRealImageScope()?.org_id) && process.env.EDITORIAL_TEST_LIVE_IMAGE_IMPORT_ENABLED==='true' &&
         process.env.EDITORIAL_TEST_LIVE_IMAGE_REVIEW_ENABLED==='true' ? {allowLiveImageReview:true} : {}),
     ...(gate.orgId === 'org-modes' && process.env.EDITORIAL_TEST_MOCK_IMAGE_IMPORT_ENABLED === 'true'
       ? {allowMockImageReview: true} : {}),
@@ -95,7 +96,8 @@ export class EditorialDeliveryActivity {
       for (const item of revisions) {
         if (!item.scope || item.scope.org_id !== cfg.orgId || item.scope.is_test !== true ||
             (item.nativePin && !allowLive) ||
-            (item.scope.image_mode !== 'disabled' && !((item.nativePin ? allowLive : cfg.wire.allowMockImageReview) &&
+            (item.scope.image_mode !== 'disabled' && !matchesEditorialRealImageBinding(item.scope) &&
+              !((item.nativePin ? allowLive : cfg.wire.allowMockImageReview) &&
               item.scope.org_id === 'org-modes' && item.scope.integration_id.startsWith('mock-review-') &&
               ['automatic','manual','after_text_approval'].includes(item.scope.image_mode))) || typeof item.task !== 'string') {
           throw new Error('editorial_revision_scope_mismatch');

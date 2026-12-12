@@ -1,3 +1,4 @@
+import { editorialRealImageScope, matchesEditorialRealImageBinding } from '@postmill-ai/nestjs-libraries/database/prisma/posts/editorial-real-image-scope';
 import {
   ForbiddenException, HttpException, Inject, Injectable, NotFoundException, Optional,
 } from '@nestjs/common';
@@ -93,7 +94,7 @@ export class EditorialReleaseService {
   }
 
   private liveEnabled(cfg: EditorialReleaseConfig): boolean {
-    return !!this.liveImages && cfg.testOrgId === 'org-modes' &&
+    return !!this.liveImages && (cfg.testOrgId === 'org-modes' || cfg.testOrgId === editorialRealImageScope()?.org_id) &&
       cfg.targetInternalId === 'max:-73052031470103' &&
       process.env.EDITORIAL_TEST_RELEASE_ENABLED === 'true' &&
       process.env.EDITORIAL_TEST_LIVE_IMAGE_RELEASE_ENABLED === 'true' &&
@@ -114,20 +115,21 @@ export class EditorialReleaseService {
         !record(view.review.last_confirmed_state)) return deny();
     const state=view.review.last_confirmed_state;
     if (state.final_approved!==true || state.rejected!==false || state.text_status!=='approved' ||
-        state.image_mode!=='automatic' || state.image_compatible!==true || state.image_intent!==null ||
+        state.image_compatible!==true || state.image_intent!==null ||
         state.text_request_id!==null || state.publishable!==false || state.dispatch_authorized!==false ||
         typeof state.seq!=='string' || !isEditorialTaskId(state.seq) || !record(state.image) ||
         !record(state.binding) || state.binding.org_id!==org || state.binding.post_id!==postId ||
         state.binding.task_id!==taskId || state.binding.is_test!==true ||
-        state.binding.integration_id!=='mock-review-image-automatic' ||
         !isDeepStrictEqual(state.binding,view.receipt.binding) ||
-        !isDeepStrictEqual(state.text,view.receipt.text) || view.receipt.image_mode!=='automatic') return deny();
+        !isDeepStrictEqual(state.text,view.receipt.text) || view.receipt.image_mode!==state.image_mode) return deny();
     const ctx=await this.posts.readLiveImageContext(org,postId,taskId,target);
     if (!record(ctx) || ctx.status!=='idle' || !isDeepStrictEqual(ctx.state,state) ||
         ctx.publishable!==false || ctx.dispatch_authorized!==false ||
         !record(ctx.scope) || ctx.scope.org_id!==org || ctx.scope.is_test!==true ||
-        ctx.scope.profile_ref!=='review-ci@v77' || ctx.scope.integration_id!=='mock-review-image-automatic' ||
-        ctx.scope.campaign_id!=='mock-image-crossdb' || ctx.scope.image_mode!=='automatic' ||
+        !(matchesEditorialRealImageBinding(ctx.scope) || (
+          org==='org-modes' && ctx.scope.profile_ref==='review-ci@v77' &&
+          ctx.scope.integration_id==='mock-review-image-automatic' &&
+          ctx.scope.campaign_id==='mock-image-crossdb' && ctx.scope.image_mode==='automatic')) ||
         typeof ctx.scope.channel_id!=='string' || !isEditorialTaskId(ctx.scope.channel_id) ||
         !record(ctx.media) || !record(ctx.media.asset)) return deny();
     const media=ctx.media,asset=media.asset;
@@ -193,7 +195,7 @@ export class EditorialReleaseService {
       view.receipt?.image_mode === 'disabled';
     if (!ready) {
       // Read-only, no native release or worker request from preview.
-      if (view.receipt?.image_mode==='automatic' && this.liveEnabled(cfg)) {
+      if ((view.receipt?.image_mode==='automatic' || view.receipt?.image_mode==='after_text_approval') && this.liveEnabled(cfg)) {
         try {
           const proof=await this.liveEvidence(cfg,postId,taskId,snapshot);
           await this.authorize(orgId,userId,'read');
@@ -228,7 +230,8 @@ export class EditorialReleaseService {
     try {
       // Only the exact pilot can choose the live route. Legacy text-only SQL
       // remains authoritative and cannot release an image-bearing draft.
-      if (orgId==='org-modes' && cfg.targetInternalId==='max:-73052031470103') {
+      if ((orgId==='org-modes' || orgId===editorialRealImageScope()?.org_id) &&
+          cfg.targetInternalId==='max:-73052031470103') {
         const view=await this.posts.readEditorialHuman(orgId,postId,taskId,cfg.targetInternalId);
         if (!record(view) || !record(view.receipt)) throw new NotFoundException('editorial_release_not_found');
         if (view.receipt.image_mode!=='disabled') {

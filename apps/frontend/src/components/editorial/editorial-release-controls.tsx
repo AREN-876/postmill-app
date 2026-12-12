@@ -26,6 +26,7 @@ export function EditorialReleaseControls({
   postId, taskId, snapshot, fetcher, mutationsBlocked, onReleaseAttempt,
 }: Props) {
   const eligible = canOfferEditorialRelease(snapshot);
+  const queueOnly = snapshot.review?.last_confirmed_state?.image_mode === 'after_text_approval';
   const api = useMemo(() => editorialReleaseClient(fetcher), [fetcher]);
   const [preview, setPreview] = useState<ReleasePreview | null>(null);
   const [reading, setReading] = useState(false);
@@ -57,10 +58,12 @@ export function EditorialReleaseControls({
   if (!eligible) return null;
 
   const canSubmit = preview?.ready === true && preview.status === 'available' &&
+    (!queueOnly || (preview.allowed_actions?.[0] === 'queue' && !!preview.next_slot)) &&
     !failedRead && !reading && !sending && !mutationsBlocked;
 
   async function submit() {
-    if (!choice || !canSubmit || (choice === 'queue' && !preview?.next_slot)) return;
+    if (!choice || !canSubmit || (choice === 'queue' && !preview?.next_slot) ||
+        (choice === 'publish_now' && (queueOnly || preview?.allowed_actions))) return;
     const action = choice;
     const publishAt = action === 'queue' ? preview.next_slot.publishAt : null;
     setChoice(null);
@@ -95,15 +98,18 @@ export function EditorialReleaseControls({
       {preview?.status === 'not_finally_approved' && (
         <p role="status">Окончательное одобрение ещё не подтверждено.</p>
       )}
+      {preview?.status === 'no_slot' && <p role="status">Свободного слота для выпуска пока нет.</p>}
       {preview?.status === 'available' && (
         <>
           {preview.next_slot
             ? <p>Ближайший свободный слот для всей истории: <strong>{preview.next_slot.localTime} МСК</strong>.</p>
-            : <p>Слоты очереди не настроены или заняты. Публикация сейчас остаётся доступной.</p>}
+            : !queueOnly && <p>Слоты очереди не настроены или заняты. Публикация сейчас остаётся доступной.</p>}
           <div className="flex gap-2 flex-wrap">
-            <Button secondary type="button" disabled={!canSubmit} onClick={() => setChoice('publish_now')}>
-              Опубликовать сейчас
-            </Button>
+            {!queueOnly && !preview.allowed_actions && (
+              <Button secondary type="button" disabled={!canSubmit} onClick={() => setChoice('publish_now')}>
+                Опубликовать сейчас
+              </Button>
+            )}
             {preview.next_slot && (
               <Button secondary type="button" disabled={!canSubmit} onClick={() => setChoice('queue')}>
                 Добавить в очередь

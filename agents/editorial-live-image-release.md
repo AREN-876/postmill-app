@@ -34,3 +34,25 @@ The existing disposable PostgreSQL integration spec now uses the real PostsRepos
 ## 028B.4C — authenticated queue-only pilot candidate
 
 4B component CI gate 1712af7 7/7, 43/43 PG tests. Existing cookie-session release controller, CSRF/RBAC and explicit membership reused; no new API/UI. Live-only release requires independent default-off EDITORIAL_TEST_LIVE_IMAGE_RELEASE_ENABLED=true, existing session/release/import/review/preview/human gates, worker=1, no mock mode, exact org/target/profile/integration/campaign and final native approval. Queue only; publish_now denied for image-bearing pilot. Existing preview port verifies real private JPEG and signed peer before/after read; exact state/pin/digest rechecked, membership and flags rechecked immediately before installed 61 release in short READ COMMITTED transaction with local GUC; SQL owns immutable release/slot checks. No bytes/pin in response, no fallback on failure, no retry after unknown COMMIT. Native schedule workflow requested only on acknowledged created=true using existing scheduler (no actual activation). Unit spec uses mocked ports, existing real migrated release tests retained; same-task actual Engine peer+worker+fake MAX 029 still required. No migration or workflow changes.
+
+## Real test binding
+
+The real test path is independently disabled by default. It requires the
+existing session and stage flags, `EDITORIAL_TEST_REAL_IMAGE_ENABLED=true`
+and a complete machine scope with channel 4 and `after_text_approval`.
+Migration 62 creates an empty immutable singleton registry. Before separately
+approved activation, the database owner must provision the exact reviewed
+org, integration, campaign and immutable profile, and verify that the runtime
+has predicate EXECUTE but cannot write the registry or assume its owner role.
+The fixed destination and mode are checked in both application and database.
+Keep the existing owner DB permissions, app scope, receipts and signed peer
+proofs distinct. Scoped deactivation uses the app flag and revocation of the
+Engine grants. In-flight or uncertain work remains subject to native settlement.
+
+This branch does not change the Engine receiver, reducer, grants or StoryGo
+protocol. Independently validate the receiver bytes and current peer policy
+for the exact real scope before any activation. Keep the existing private
+persistent volume and verify it is disjoint from public media storage. The
+real test path accepts only the existing OpenAI JPEG contract, with no change
+to the historical fixtures. Final release is queue-only and uses the existing
+single-attempt worker and signed current authority checks.

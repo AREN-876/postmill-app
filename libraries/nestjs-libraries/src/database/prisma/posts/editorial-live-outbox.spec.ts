@@ -67,6 +67,27 @@ describe('native live outbox delivery',()=>{
   expect(posts.importEditorialDecisionResult).not.toHaveBeenCalled();
   expect(mock).not.toHaveBeenCalled();
  });
+ it('reconciles the unpinned real pre-image event after deactivation without claiming a send',async()=>{
+  const real={...scope,org_id:'real-test-org',integration_id:'real-test-max',channel_id:'4',
+   profile_ref:'real-test@v1',image_mode:'after_text_approval' as const};
+  const realConfig={...config,orgId:real.org_id,allowLiveImageReview:false,allowMockImageReview:false};
+  const original={...pending,org_id:real.org_id,event:{...pending.event,action:'approve_text',image:null,
+   binding:{...pending.event.binding,org_id:real.org_id,integration_id:real.integration_id,profile_ref:real.profile_ref}}};
+  vi.stubEnv('EDITORIAL_TEST_REAL_IMAGE_ENABLED','false');
+  try {
+   posts.readPendingEditorialDelivery.mockResolvedValue(original);
+   mock.mockResolvedValueOnce(missing).mockResolvedValueOnce({...accepted,found:true,
+    outcome:{...accepted.outcome,newly_applied:false,replay:true}});
+   expect(await service.deliverPending(real,task,target,realConfig)).toMatchObject({status:'unknown',operation:'lookup'});
+   expect(await service.deliverPending(real,task,target,realConfig)).toMatchObject({status:'recorded',operation:'lookup'});
+   expect(mock.mock.calls.map(call=>call[2])).toEqual(['lookup','lookup']);
+   expect(posts.reserveEditorialSubmit).not.toHaveBeenCalled();
+   expect(posts.reserveEditorialRecovery).not.toHaveBeenCalled();
+   expect(posts.importEditorialDecisionResult).toHaveBeenCalledExactlyOnceWith(
+    real,task,target,eid,original.payload_sha256,expect.any(Object));
+   expect(live).not.toHaveBeenCalled();
+  } finally { vi.unstubAllEnvs(); }
+ });
  it('reconciles by signed lookup without claiming another send',async()=>{
   live.mockResolvedValueOnce({...accepted,found:true,outcome:{...accepted.outcome,newly_applied:false,replay:true}});
   await expect(service.reconcileOnce(scope,task,target,config)).resolves.toMatchObject({status:'recorded'});

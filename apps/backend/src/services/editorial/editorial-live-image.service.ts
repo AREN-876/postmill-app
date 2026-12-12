@@ -1,3 +1,4 @@
+import { editorialRealImageScope, matchesEditorialRealImageBinding } from '@postmill-ai/nestjs-libraries/database/prisma/posts/editorial-real-image-scope';
 import { HttpException, Inject, Injectable } from '@nestjs/common';
 import { createHash } from 'node:crypto';
 import { readFileSync } from 'node:fs';
@@ -20,17 +21,17 @@ function unavailable(): never { throw new HttpException('editorial_image_import_
 
 export function liveImageImportEnabled(org: string, target: string,
   env: Readonly<Record<string, string | undefined>> = process.env): boolean {
-  return org === ORG && target === TARGET && env.EDITORIAL_TEST_SESSION_ENABLED === 'true' &&
-    env.EDITORIAL_TEST_ORG_ID === ORG && env.EDITORIAL_TEST_MAX_TARGET === TARGET &&
+  return (org === ORG || org === editorialRealImageScope(env)?.org_id) && target === TARGET &&
+    env.EDITORIAL_TEST_SESSION_ENABLED === 'true' && env.EDITORIAL_TEST_ORG_ID === org && env.EDITORIAL_TEST_MAX_TARGET === TARGET &&
     env.EDITORIAL_TEST_LIVE_IMAGE_IMPORT_ENABLED === 'true';
 }
 export function liveImagePreviewEnabled(org: string,target: string): boolean {
   return liveImageImportEnabled(org,target) && process.env.EDITORIAL_TEST_LIVE_IMAGE_REVIEW_ENABLED==='true' &&
     process.env.EDITORIAL_TEST_LIVE_IMAGE_PREVIEW_ENABLED==='true';
 }
-function wireConfig(): EditorialWireConfig {
+function wireConfig(org: string): EditorialWireConfig {
   const wire = {
-    orgId: ORG,
+    orgId: org,
     allowLiveImageRead: true,
     allowLiveImageReview: true,
     allowLiveImagePreview: true,
@@ -44,6 +45,11 @@ function wireConfig(): EditorialWireConfig {
 // Explicit test-target service, registered only in the gated human session module. No background sweep, no paid operation,
 // no publication. Bytes are stored outside the public LOCAL adapter namespace.
 // Metadata and File row commit together in the SQL receipt transaction.
+function liveScope(scope: Record<string, unknown>) {
+  return (scope.org_id === ORG && typeof scope.integration_id === 'string' &&
+    scope.integration_id.startsWith('mock-review-')) || matchesEditorialRealImageBinding(scope);
+}
+
 @Injectable()
 export class EditorialLiveImageService {
   constructor(@Inject(PostsRepository) private readonly posts: PostsRepository,
@@ -59,12 +65,12 @@ export class EditorialLiveImageService {
   // authority is checked before local bytes and again before returning them.
   // Point-in-time proof, not a distributed lease or publication approval.
   async preview(org: string, pid: string, task: string, target: string, currentState: unknown,
-    wire: () => EditorialWireConfig=wireConfig, check=checkEditorialLivePreview) {
+    wire: (org: string) => EditorialWireConfig=wireConfig, check=checkEditorialLivePreview) {
     if (!liveImagePreviewEnabled(org,target)) return undefined;
     try {
       const ctx = await this.posts.readLiveImageContext(org,pid,task,target);
       if (!record(ctx) || !record(ctx.state) || !record(ctx.scope) ||
-          ctx.scope.org_id !== org || typeof ctx.scope.channel_id!=='string' || ctx.status !== 'idle' ||
+          ctx.scope.org_id !== org || !liveScope(ctx.scope) || typeof ctx.scope.channel_id!=='string' || ctx.status !== 'idle' ||
           !record(currentState) || !isDeepStrictEqual(ctx.state,currentState) ||
           ctx.state.rejected !== false || !record(ctx.state.image) ||
           !record(ctx.media)) unavailable();
@@ -82,7 +88,7 @@ export class EditorialLiveImageService {
           typeof ctx.state.image_compatible !== 'boolean') unavailable();
       const request={org_id:org,task_id:task,channel_id:ctx.scope.channel_id,state:ctx.state};
       const pin={plan_id:a.plan_id,native_file_id:m.file_id,asset_sha256:a.sha256};
-      const config=wire();
+      const config=wire(org);
       if (!await check(request,pin,config)) unavailable();
       const bytes=await this.readBytes(await EditorialPrivateImageStore.open(),m.path,a as unknown as EditorialLiveImageAsset);
       // Verify the entire DB snapshot and native receipt again after IO.
@@ -101,19 +107,19 @@ export class EditorialLiveImageService {
   }
 
   async import(org: string, pid: string, task: string, target: string, seq: string,
-    wire: () => EditorialWireConfig = wireConfig, fetchImage = fetchEditorialLiveImage,
+    wire: (org: string) => EditorialWireConfig = wireConfig, fetchImage = fetchEditorialLiveImage,
     beforeWrite: () => Promise<void> = async () => undefined) {
     if (!liveImageImportEnabled(org,target)) throw new HttpException('editorial_image_import_disabled',404);
     try {
       const ctx = await this.posts.readLiveImageContext(org,pid,task,target);
       if (!record(ctx) || !record(ctx.state) || !record(ctx.scope) || ctx.state.seq !== seq ||
-          ctx.scope.org_id !== org || typeof ctx.scope.channel_id !== 'string' ||
+          ctx.scope.org_id !== org || !liveScope(ctx.scope) || typeof ctx.scope.channel_id !== 'string' ||
           ctx.state.rejected !== false) throw new HttpException('editorial_image_import_conflict',409);
       if (ctx.status === 'image_import_uncertain') return {status:'uncertain',publishable:false,dispatch_authorized:false};
       if (ctx.status !== 'idle' || ctx.state.image_compatible !== false ||
           typeof ctx.state.image_intent !== 'string') throw new HttpException('editorial_image_import_conflict',409);
       const request = {org_id:org,task_id:task,channel_id:ctx.scope.channel_id,state:ctx.state};
-      const config = wire();
+      const config = wire(org);
       const fetched = await fetchImage(request,config);
       if (!fetched) return {status:'not_ready',publishable:false,dispatch_authorized:false};
       const asset=fetched.proof.manifest[0];

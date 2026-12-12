@@ -21,7 +21,7 @@ describe('inactive private release photo preflight',()=>{
     fingerprint:'e'.repeat(64),confirmed_seq:'3',target:'max:-73052031470103',publishable:false,dispatch_authorized:false,
     request:{org_id:org,task_id:'42',channel_id:'1',state:{seq:'3',final_approved:true,rejected:false,
       text_status:'approved',image_compatible:true,image_intent:null,text_request_id:null,
-      publishable:false,dispatch_authorized:false,binding:{post_id:source,org_id:org,task_id:'42',is_test:true},
+      publishable:false,dispatch_authorized:false,binding:{post_id:source,org_id:org,task_id:'42',is_test:true,integration_id:'mock-review-image-automatic'},
       image:{revision:1,sha256:'c'.repeat(64)}}},
     pin:{plan_id:plan,native_file_id:file,asset_sha256:sha256},
     media:{file_id:file,revision:1,path:'editorial-private:v1:'+id+'.jpg',sha256,mime:'image/jpeg',size_bytes:bytes.length,
@@ -70,6 +70,46 @@ describe('inactive private release photo preflight',()=>{
   projection.media.sha256=digest;projection.pin.asset_sha256=digest;
   projection.media.asset.sha256=digest;projection.media.size_bytes=bytes.length;projection.media.asset.size_bytes=bytes.length;
   await expect(invoke()).rejects.toThrow();
+ });
+ it('rechecks the exact real test binding and permits one private handoff only',async()=>{
+  const flags={EDITORIAL_TEST_REAL_IMAGE_ENABLED:'true',EDITORIAL_TEST_SESSION_ENABLED:'true',
+    EDITORIAL_TEST_ORG_ID:'real-test-org',EDITORIAL_TEST_INTEGRATION_ID:'real-test-max',
+    EDITORIAL_TEST_CAMPAIGN_ID:'real-test-campaign',EDITORIAL_TEST_PROFILE_REF:'real-test@v1',
+    EDITORIAL_TEST_CHANNEL_ID:'4',EDITORIAL_TEST_IMAGE_MODE:'after_text_approval',
+    EDITORIAL_TEST_MAX_TARGET:'max:-73052031470103'};
+  for (const [key,value] of Object.entries(flags)) vi.stubEnv(key,value);
+  try {
+   const real={...identity,orgId:flags.EDITORIAL_TEST_ORG_ID};
+   const realWire={...wire,orgId:real.orgId};
+   projection.request.org_id=real.orgId;
+   projection.request.channel_id='4';
+   projection.request.state.image_mode='after_text_approval';
+   Object.assign(projection.request.state.binding,{org_id:real.orgId,
+     integration_id:flags.EDITORIAL_TEST_INTEGRATION_ID,profile_ref:flags.EDITORIAL_TEST_PROFILE_REF});
+   bytes=await makeLiveJpegFixture(1536,1024);
+   const sha256=createHash('sha256').update(bytes).digest('hex');
+   projection.media.sha256=projection.pin.asset_sha256=sha256;
+   projection.media.size_bytes=bytes.length;
+   Object.assign(projection.media.asset,{sha256,size_bytes:bytes.length,width:1536,height:1024,
+     provider:'openai',model:'gpt-image-2.6-flare'});
+   const claim=vi.fn().mockResolvedValue({attempt:1,occurrenceId:occurrence});
+   const readStarted=vi.fn(async()=>structuredClone(projection)),hold=vi.fn();
+   const send=vi.fn(async (_payload, authority)=>{
+    const upload={sha256,bytes:bytes.length,mime_type:'image/jpeg' as const};
+    expect(await authority.beforePublication(upload)).toEqual({allowed:true});
+    expect(await authority.beforePublication(upload)).toEqual({allowed:false});
+   });
+   const deps={read,check,open,wire:realWire,claim,readStarted,hold,send};
+   await expect(qualifyPrivateReleaseHandoff({...real,orgId:'other'},deps)).rejects.toThrow();
+   projection.request.channel_id='5';
+   await expect(qualifyPrivateReleaseHandoff(real,deps)).rejects.toThrow();
+   projection.request.channel_id='4';
+   check.mockResolvedValueOnce(false);
+   await expect(qualifyPrivateReleaseHandoff(real,deps)).rejects.toThrow();
+   expect(claim).not.toHaveBeenCalled();expect(send).not.toHaveBeenCalled();
+   expect(await qualifyPrivateReleaseHandoff(real,deps)).toEqual({status:'handoff_returned'});
+   expect(claim).toHaveBeenCalledTimes(1);expect(send).toHaveBeenCalledTimes(1);
+  } finally { vi.unstubAllEnvs(); }
  });
  it('only a fresh native claim reaches the mock transport, with exact post-claim reads',async()=>{
   const claim=vi.fn().mockResolvedValueOnce({attempt:1,occurrenceId:occurrence}).mockResolvedValue({blocked:true});

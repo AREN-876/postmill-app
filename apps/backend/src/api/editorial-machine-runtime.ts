@@ -1,3 +1,4 @@
+import { editorialRealImageScope } from '@postmill-ai/nestjs-libraries/database/prisma/posts/editorial-real-image-scope';
 /**
  * Explicit, default-off machine DRAFT ingress for the operator-confirmed test MAX channel.
  *
@@ -40,7 +41,7 @@ export function editorialMachineConfig(
       !channel || !CHANNEL.test(channel) ||
       (channel.length === 19 && channel > '9223372036854775807') ||
       !profile || !PROFILE.test(profile) ||
-      imageMode !== 'disabled' ||
+      (imageMode !== 'disabled' && (imageMode !== 'after_text_approval' || !editorialRealImageScope(env))) ||
       !digest || !SHA256.test(digest) ||
       !expires || !ISO_UTC.test(expires) ||
       !Number.isFinite(now)) {
@@ -60,7 +61,7 @@ export function editorialMachineConfig(
       channel_id: channel,
       profile_ref: profile,
       is_test: true,
-      image_mode: 'disabled',
+      image_mode: imageMode,
       token_sha256: digest,
       expires_at: expires,
     },
