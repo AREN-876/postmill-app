@@ -4,6 +4,8 @@ import importlib.util
 import json
 import hashlib
 from pathlib import Path
+import shutil
+import tempfile
 import unittest
 from unittest.mock import patch
 
@@ -14,11 +16,10 @@ readiness = importlib.util.module_from_spec(spec)
 loader.exec_module(readiness)
 
 
-def fake_inventory(status="NOT_APPLIED", **changes):
-    # Actual 61 migration files are checked out in CI; hashes are not mocked,
-    # but Docker/psql responses are. This catches SQL migration text changes.
+def fake_inventory(status="NOT_APPLIED", *, count=None, **changes):
+    # Use actual source bytes and an independent reviewed manifest.
     paths = sorted(readiness.MIGRATION_ROOT.glob("*/migration.sql"))
-    names = paths if status == "APPLIED" else paths[:44]
+    names = paths[:count if count is not None else (61 if status == "APPLIED" else 44)]
     ledger = [
         {"name": p.parent.name, "checksum": hashlib.sha256(p.read_bytes()).hexdigest(),
          "finished": True, "rolled_back": False}
@@ -30,7 +31,12 @@ def fake_inventory(status="NOT_APPLIED", **changes):
         "postgres_version": "17.12",
         "completed_migrations": len(names),
         "unfinished_migrations": 0,
-        "editorial_migrations": {m: status for m in readiness.MIGRATIONS},
+        "editorial_migrations": {
+            name: "APPLIED" if index < len(names) - 44 else "NOT_APPLIED"
+            for index, name in enumerate(readiness.MIGRATIONS)
+        },
+        "pm62_registry": len(names) == 62,
+        "pm62_predicate": len(names) == 62,
         "managed_draft_column": status == "APPLIED",
         "editorial_receipts": status == "APPLIED",
         "enabled_max_integrations": 1,
@@ -100,10 +106,58 @@ class ReadinessTests(unittest.TestCase):
         row = fake_inventory("APPLIED", completed_migrations=61, active_campaigns=1)
         result = self.run_inventory(row)
         self.assertTrue(result["inventory"]["schema_installed"])
+        self.assertFalse(result["inventory"]["real_test_image_schema_installed"])
         self.assertEqual(result["prisma_migration_checksum_audit"]["applied_count"], 61)
         self.assertEqual(result["runtime_module_activation"], "NOT_VERIFIED")
         self.assertEqual(result["editorial_connection"], "NOT_VERIFIED")
         self.assertFalse(result["approved_to_deploy"])
+
+    def test_exact_pm62_inventory_never_grants_activation(self):
+        result = self.run_inventory(fake_inventory("APPLIED", count=62))
+        self.assertTrue(result["inventory"]["schema_installed"])
+        self.assertTrue(result["inventory"]["real_test_image_schema_installed"])
+        self.assertEqual(result["prisma_migration_checksum_audit"]["applied_count"], 62)
+        self.assertEqual(result["runtime_module_activation"], "NOT_VERIFIED")
+        self.assertFalse(result["approved_to_deploy"])
+
+    def test_pm62_catalog_and_ledger_must_agree(self):
+        for key in ("pm62_registry", "pm62_predicate"):
+            for count, value in ((61, True), (62, False)):
+                with self.subTest(key=key, count=count):
+                    with self.assertRaisesRegex(readiness.Refused, "PM62 catalog disagrees"):
+                        self.run_inventory(fake_inventory("APPLIED", count=count, **{key: value}))
+
+    def test_pm62_ledger_checksum_and_completion_fail_closed(self):
+        for key, value, message in (
+            ("checksum", "0" * 64, "checksum mismatch"),
+            ("finished", False, "not successfully completed"),
+            ("rolled_back", True, "not successfully completed"),
+            ("name", "unexpected-pm62", "do not match"),
+        ):
+            with self.subTest(key=key):
+                row = fake_inventory("APPLIED", count=62)
+                row["prisma_ledger"][-1][key] = value
+                with self.assertRaisesRegex(readiness.Refused, message):
+                    self.run_inventory(row)
+
+    def test_changed_source_refused_even_when_ledger_matches_changed_bytes(self):
+        row = fake_inventory("APPLIED", count=62)
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary) / "migrations"
+            shutil.copytree(readiness.MIGRATION_ROOT, root)
+            for index in (0, 61):
+                with self.subTest(index=index):
+                    entry = row["prisma_ledger"][index]
+                    source = root / entry["name"] / "migration.sql"
+                    original = source.read_bytes()
+                    source.write_bytes(original + b"\n-- changed\n")
+                    digest = entry["checksum"]
+                    entry["checksum"] = hashlib.sha256(source.read_bytes()).hexdigest()
+                    with patch.object(readiness, "MIGRATION_ROOT", root):
+                        with self.assertRaisesRegex(readiness.Refused, "reviewed source manifest"):
+                            self.run_inventory(row)
+                    source.write_bytes(original)
+                    entry["checksum"] = digest
 
     def test_historical_53_migrations_match_but_do_not_claim_text_install(self):
         row = fake_inventory()
@@ -155,7 +209,7 @@ class ReadinessTests(unittest.TestCase):
             row["editorial_migrations"][name] = "NOT_APPLIED"
         result = self.run_inventory(row)
         self.assertEqual(result["prisma_migration_checksum_audit"]["applied_count"], 56)
-        self.assertEqual(result["prisma_migration_checksum_audit"]["source_file_count"], 61)
+        self.assertEqual(result["prisma_migration_checksum_audit"]["source_file_count"], 62)
         self.assertFalse(result["inventory"]["schema_installed"])
         self.assertFalse(result["approved_to_deploy"])
 
@@ -187,7 +241,7 @@ class ReadinessTests(unittest.TestCase):
             row["editorial_migrations"][name] = "NOT_APPLIED"
         result = self.run_inventory(row)
         self.assertEqual(result["prisma_migration_checksum_audit"]["applied_count"], 59)
-        self.assertEqual(result["prisma_migration_checksum_audit"]["source_file_count"], 61)
+        self.assertEqual(result["prisma_migration_checksum_audit"]["source_file_count"], 62)
         self.assertFalse(result["inventory"]["schema_installed"])
         self.assertFalse(result["approved_to_deploy"])
 
@@ -198,7 +252,7 @@ class ReadinessTests(unittest.TestCase):
         row["editorial_migrations"]["20261125200000_editorial_live_image_release"] = "NOT_APPLIED"
         result = self.run_inventory(row)
         self.assertEqual(result["prisma_migration_checksum_audit"]["applied_count"], 60)
-        self.assertEqual(result["prisma_migration_checksum_audit"]["source_file_count"], 61)
+        self.assertEqual(result["prisma_migration_checksum_audit"]["source_file_count"], 62)
         self.assertFalse(result["inventory"]["schema_installed"])
         self.assertFalse(result["approved_to_deploy"])
 

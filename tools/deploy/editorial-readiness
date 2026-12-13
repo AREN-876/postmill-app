@@ -2,7 +2,7 @@
 """Read-only VPS inventory for Editorial 06B. Never installs, migrates or deploys.
 
 This probes the *running* containers and compares the live migration
-ledger against the reviewed local 61-migration checkout. It does not establish
+ledger against the reviewed local migration checkout. It does not establish
 schema/data identity or readiness to deploy. Does not verify credentials, Postmill route activation,
 MAX safety, backup integrity, or Editorial/PG end-to-end behavior.
 """
@@ -10,20 +10,14 @@ from __future__ import annotations
 
 import argparse
 import json
-import hashlib
-from pathlib import Path
 import os
 import subprocess
 import sys
 
+from editorial_migration_ledger import LEDGER_JSON, MIGRATION_ROOT, PM62, Refused, verify_ledger
+
 POSTMILL = "postmill-postmill-1"
 POSTGRES = "postmill-postgres-1"
-# Local source is required to validate the checksums in _prisma_migrations.
-# It must be the full reviewed fork checkout (61 migration.sql files).
-MIGRATION_ROOT = Path(__file__).resolve().parents[2] / (
-    "libraries/nestjs-libraries/src/database/prisma/migrations"
-)
-BASELINE_LAST = "20261114090000_max_target_binding"
 MIGRATIONS = (
     "20261119120000_editorial_draft_fence",
     "20261119130000_editorial_draft_receipt",
@@ -42,6 +36,7 @@ MIGRATIONS = (
     "20261124180000_editorial_mock_image_release",
     "20261124200000_editorial_live_image_import",
     "20261125200000_editorial_live_image_release",
+    PM62,
 )
 
 # Fixed SQL, fixed containers, no user-supplied SQL, credentials, or queries.
@@ -71,14 +66,7 @@ WITH expected(name) AS (
 SELECT json_build_object(
  'database', current_database(),
  'postgres_version', current_setting('server_version'),
- 'prisma_ledger',
-   (SELECT COALESCE(json_agg(json_build_object(
-       'name', migration_name,
-       'checksum', checksum,
-       'finished', finished_at IS NOT NULL,
-       'rolled_back', rolled_back_at IS NOT NULL
-   ) ORDER BY started_at), '[]'::json)
-   FROM public."_prisma_migrations"),
+ 'prisma_ledger', %s,
  'completed_migrations',
    (SELECT count(*) FROM public."_prisma_migrations" WHERE finished_at IS NOT NULL),
  'unfinished_migrations',
@@ -92,6 +80,8 @@ SELECT json_build_object(
              AND column_name='editorialTaskId'),
  'editorial_receipts',
    to_regclass('public."EditorialDraftReceipt"') IS NOT NULL,
+ 'pm62_registry', to_regclass('public."EditorialRealTestImageBinding"') IS NOT NULL,
+ 'pm62_predicate', to_regprocedure('public.postmill_real_test_image_scope_v1(jsonb,text)') IS NOT NULL,
  'enabled_max_integrations',
    (SELECT count(*) FROM public."Integration"
     WHERE "providerIdentifier"='max'
@@ -119,7 +109,7 @@ SELECT json_build_object(
     WHERE NOT archived AND "deletedAt" IS NULL)
 )::text;
 ROLLBACK;
-""" % EXPECTED
+""" % (EXPECTED, LEDGER_JSON)
 
 DOCKER = ("docker", "--host=unix:///var/run/docker.sock")
 STATUS_FORMAT = "{{.State.Running}}|{{if .State.Health}}{{.State.Health.Status}}{{else}}unknown{{end}}"
@@ -129,10 +119,6 @@ PSQL = (
     'exec psql -X -w -U "$POSTGRES_USER" -d "$POSTGRES_DB" '
     '-v ON_ERROR_STOP=1 -P pager=off -Atq',
 )
-
-
-class Refused(Exception):
-    """Fail without logging potentially sensitive Docker/psql diagnostics."""
 
 
 def invoke(args: tuple[str, ...], *, sql: str | None = None) -> str:
@@ -163,49 +149,10 @@ def get_status(container: str) -> dict[str, str | bool]:
 
 
 def verify_applied_checksums(db: dict[str, object]) -> dict[str, object]:
-    """Compare *actual* Prisma checksums with reviewed migration.sql bytes.
-
-    This validates migration-file provenance, not full live DB schema/data.
-    Any mismatch or unknown migration blocks a claimed baseline match.
-    Only sanitized status/counts leave this function; no DB credentials or SQL.
-    """
-    try:
-        files = sorted(MIGRATION_ROOT.glob("*/migration.sql"))
-        if (len(files) != 61 or files[43].parent.name != BASELINE_LAST
-                or tuple(p.parent.name for p in files[44:]) != MIGRATIONS):
-            raise Refused("local migration checkout is not the reviewed 61-file tree")
-        expected = {
-            p.parent.name: hashlib.sha256(p.read_bytes()).hexdigest()
-            for p in files
-        }
-    except OSError as exc:
-        raise Refused("unable to read reviewed local migration files") from exc
-    rows = db.pop("prisma_ledger", None)
-    if not isinstance(rows, list) or len(rows) not in (44, 51, 52, 53, 54, 55, 56, 57, 58, 59, 60, 61):
-        raise Refused("unexpected Prisma migration ledger size")
-    names = [r.get("name") for r in rows if isinstance(r, dict)]
-    if len(names) != len(rows) or len(set(names)) != len(names):
-        raise Refused("duplicate or malformed Prisma ledger names")
-    local_names = set(list(expected)[:len(rows)])
-    if set(names) != local_names:
-        raise Refused("installed Prisma migrations do not match the local baseline")
-    mismatched = []
-    for row in rows:
-        if row.get("finished") is not True or row.get("rolled_back") is not False:
-            raise Refused("Prisma migration is not successfully completed")
-        if row.get("checksum") != expected[row["name"]]:
-            mismatched.append(row["name"])
-    if mismatched:
-        raise Refused("Prisma migration checksum mismatch: " + ", ".join(mismatched[:4]))
-    if db.get("completed_migrations") != len(rows):
+    baseline = verify_ledger(db.pop("prisma_ledger", None), MIGRATION_ROOT)
+    if db.get("completed_migrations") != baseline["applied_count"]:
         raise Refused("Prisma completed count and ledger disagree")
-    return {
-        "status": "MATCHED",
-        "applied_count": len(rows),
-        "source_file_count": len(files),
-        "scope": "migration_names_and_sha256_only",
-        "live_schema_or_data_verified": False,
-    }
+    return baseline
 
 
 def collect() -> dict[str, object]:
@@ -237,6 +184,9 @@ def collect() -> dict[str, object]:
     if any(migrations[name] != ("APPLIED" if i < applied else "NOT_APPLIED")
            for i, name in enumerate(MIGRATIONS)):
         raise Refused("editorial migration inventory disagrees with verified ledger")
+    pm62_applied = migrations[PM62] == "APPLIED"
+    if db.get("pm62_registry") is not pm62_applied or db.get("pm62_predicate") is not pm62_applied:
+        raise Refused("PM62 catalog disagrees with verified ledger")
 
     # An exact native MAX target mapping is evidence, NOT deployment approval.
     # Its organization/integration IDs must still be checked against trusted
@@ -263,11 +213,12 @@ def collect() -> dict[str, object]:
 
     # "Ready for test activation" is intentionally not inferred from SQL alone.
     db["schema_installed"] = (
-        all(value == "APPLIED" for value in migrations.values())
+        all(migrations[name] == "APPLIED" for name in MIGRATIONS[:-1])
         and db.get("managed_draft_column") is True
         and db.get("editorial_receipts") is True
         and db.get("unfinished_migrations") == 0
     )
+    db["real_test_image_schema_installed"] = db["schema_installed"] and pm62_applied
     return {
         "mode": "read_only",
         "postmill": postmill,

@@ -29,21 +29,25 @@ checkout of this fork **on the VPS**. It requires local Docker CLI access and
 uses fixed `docker inspect` plus `docker exec` with `BEGIN READ ONLY`; it
 never pulls an image, alters a file/role, migrates, creates a draft, exposes
 Postmill secrets, or contacts MAX. Output is a bounded inventory containing
-the image reference, container health, completed/unfinished migrations, the
-nine Editorial migration states, and counts of enabled MAX integrations and
+the image reference, container health, completed/unfinished migrations,
+Editorial migration states, and counts of enabled MAX integrations and
 active campaigns. It does not report IDs, credentials, or editorial content.
 
 The same `--check` now compares the live Postmill `_prisma_migrations`
-ledger (44, 51, 52 or 53 completed rows) against the exact SHA-256 of each
-`migration.sql` in the **local full 53-file fork checkout**. A missing source
-tree, changed migration checksum, missing/extra migration, incomplete or
+ledger (44 or 51 through 62 completed rows) against the exact SHA-256 of each
+`migration.sql` in a reviewed checkout. Keep the companion
+`tools/deploy/editorial_migration_ledger.py` with the readiness script and the
+full migration directory. A missing or unreviewed source tree, changed
+migration checksum, missing/extra migration, incomplete or
 rolled-back entry is a hard refusal; only counts/status are printed, not raw
 ledger checksums, PostgreSQL errors or secrets. This is read-only and does
 not execute the migration SQL. Correct checksums prove migration-file provenance
 only, not live schema equivalence, data integrity, or deployment authorization.
 
 A successful `--check` invocation means **only that the inventory succeeded**.
-`schema_installed` is a necessary DB condition, not runtime readiness.
+`schema_installed` describes the historical 61-migration Editorial schema.
+`real_test_image_schema_installed` additionally requires the exact migration
+62 ledger entry and its registry and predicate in the PostgreSQL catalog.
 The tool deliberately leaves module activation, test-org/target mapping,
 Editorial-014B role/HTTP/DB connectivity, backup restore, publication fences
 and deployment permission as NOT_VERIFIED/false. There is **no `--apply`**,

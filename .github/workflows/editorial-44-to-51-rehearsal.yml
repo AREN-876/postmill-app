@@ -3,8 +3,10 @@ on:
   pull_request:
     paths:
       - 'tools/deploy/test_editorial_44_to_51_upgrade.sh'
+      - 'tools/deploy/editorial_migration_ledger.py'
       - 'tools/db/editorial-image-full-assertions.sql'
       - 'tools/db/editorial-live-image-full-assertions.sql'
+      - 'tools/db/editorial-pm62-schema-assertions.sql'
       - '.github/workflows/editorial-44-to-51-rehearsal.yml'
       - 'libraries/nestjs-libraries/src/database/prisma/migrations/**'
       - 'libraries/nestjs-libraries/src/database/prisma/schema.prisma'
@@ -38,7 +40,7 @@ jobs:
       - uses: actions/setup-node@v7
         with:
           node-version: '24.24.0'
-      - name: Rehearse historical 44-to-61 Prisma migration on a restored clone
+      - name: Rehearse historical 44-to-61 and exact 61-to-62 upgrades on restored clones
         env:
           EDX_44_51_CI: '1'
           PG_CI_CONTAINER: ${{ job.services.postgres.id }}

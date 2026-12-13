@@ -17,6 +17,7 @@ SOURCE=postmill-db-local
 RESTORE=postmill-editorial-restore-ci
 DBUSER=postmill-local
 BACKUP=/tmp/editorial-ci-full-prisma.dump
+LEDGER=tools/deploy/editorial_migration_ledger.py
 
 sql() {
   docker exec -i "$C" psql -X -w -U "$DBUSER" \
@@ -26,13 +27,9 @@ sql() {
 SELECT current_database();
 SQL
 )" == "$SOURCE" ]]
-[[ "$(sql "$SOURCE" <<'SQL'
-SELECT COUNT(*) FROM "_prisma_migrations" WHERE finished_at IS NOT NULL;
-SQL
-)" == '61' ]] || {
-  echo 'FAIL: source must contain all 61 reviewed migrations before backup' >&2
-  exit 1
-}
+query=$(python3 -B "$LEDGER" --query)
+sql "$SOURCE" <<< "$query" | python3 -B "$LEDGER" --exact 62
+sql "$SOURCE" < tools/db/editorial-pm62-schema-assertions.sql
 [[ "$(sql "$SOURCE" <<'SQL'
 SELECT COUNT(*) FROM "EditorialDraftReceipt";
 SQL
@@ -63,15 +60,15 @@ docker exec "$C" pg_restore --list "$BACKUP" >/dev/null
 docker exec "$C" createdb -U "$DBUSER" "$RESTORE"
 docker exec "$C" pg_restore -U "$DBUSER" --exit-on-error \
   --no-owner -d "$RESTORE" "$BACKUP"
+sql "$RESTORE" <<< "$query" | python3 -B "$LEDGER" --exact 62
+sql "$RESTORE" < tools/db/editorial-pm62-schema-assertions.sql
 
 sql "$RESTORE" <<'SQL'
 DO $ci$
-DECLARE migrations integer; draft_count integer; release_count integer;
+DECLARE draft_count integer; release_count integer;
   install_count integer; invalid integer; invalid_releases integer;
   invalid_installs integer;
 BEGIN
-  SELECT count(*) INTO migrations FROM "_prisma_migrations"
-   WHERE finished_at IS NOT NULL;
   SELECT count(*) INTO draft_count FROM "EditorialDraftReceipt";
   SELECT count(*) INTO release_count FROM "EditorialRelease";
   SELECT count(*) INTO install_count FROM "EditorialTextInstall";
@@ -95,7 +92,7 @@ BEGIN
    JOIN "EditorialDraftReceipt" r ON r."postId"=p.id
    WHERE p.state<>'DRAFT' OR p."approvalStatus"<>'pending'
       OR p."editorialTaskId" IS NULL OR p."group"<>'editorial-v1-'||p.id;
-  IF migrations<>61 OR draft_count<>3 OR release_count<>2 OR install_count<>1
+  IF draft_count<>3 OR release_count<>2 OR install_count<>1
     OR invalid<>0 OR invalid_releases<>0 OR invalid_installs<>0
     OR to_regclass('public."EditorialDecisionOutbox"') IS NULL
     OR to_regclass('public."EditorialDecisionResult"') IS NULL
