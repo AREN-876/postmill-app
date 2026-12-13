@@ -559,6 +559,15 @@ model Post {
   @@index([brandId])
 }
 
+// Provisioned once by the database owner. The native SQL predicate is read-only.
+model EditorialRealTestImageBinding {
+  singleton     Boolean @id @default(true)
+  orgId         String
+  integrationId String
+  campaignId    String
+  profileRef    String
+}
+
 // One explicit post-approval release. The original managed DRAFT remains
 // immutable; its single publication Post is handled by the native MAX worker.
 model EditorialRelease {

@@ -722,6 +722,33 @@ describe('StoryGo Gateway (synthetic HTTPS only)', () => {
       });
     });
 
+    it('admits only the configured real test org and attempt one on the private route', async () => {
+      await isolated(async () => {
+        const env = {
+          EDITORIAL_TEST_REAL_IMAGE_ENABLED: 'true', EDITORIAL_TEST_IMAGE_MODE: 'after_text_approval',
+          EDITORIAL_TEST_CHANNEL_ID: '4', EDITORIAL_TEST_MAX_TARGET: 'max:' + channel,
+          EDITORIAL_TEST_ORG_ID: 'real-image-test-org',
+        };
+        const before = Object.fromEntries(Object.keys(env).map(key => [key, process.env[key]]));
+        Object.assign(process.env, env);
+        try {
+          const real = { ...context(), identity: { ...identity, orgId: env.EDITORIAL_TEST_ORG_ID } };
+          await expect(provider.postEditorialLiveStory(channel, outbound, photo,
+            { ...real, identity: { ...real.identity, orgId: 'other-org' } })).rejects.toThrow('operator review');
+          await expect(provider.postEditorialLiveStory(channel, outbound, photo,
+            { ...real, identity: { ...real.identity, attempt: 2 as 1 } })).rejects.toThrow('operator review');
+          expect(calls()).toEqual([]);
+          wire.mockResolvedValueOnce(response(upload(), 201)).mockResolvedValueOnce(response(final));
+          expect((await provider.postEditorialLiveStory(channel, outbound, photo, real))[0].postId).toBe('mid.fake');
+          expect(calls()).toEqual([['media', 'POST'], ['publications', 'POST']]);
+        } finally {
+          for (const [key, value] of Object.entries(before)) {
+            if (value === undefined) delete process.env[key]; else process.env[key] = value;
+          }
+        }
+      });
+    });
+
     it.each(['ttl299','missing','ms','uuid','digest','mime','size','future'] as const)(
       'holds invalid upload receipt %s before callback', async scenario => {
         await isolated(async () => {

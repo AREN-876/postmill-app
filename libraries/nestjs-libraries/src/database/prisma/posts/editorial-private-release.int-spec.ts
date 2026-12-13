@@ -50,7 +50,7 @@ beforeAll(async()=>{
  });
  await pg.connect();pgConnected=true;
  expect((await pg.query('SELECT current_database() AS name')).rows[0].name).toBe(name);
- expect(Number((await pg.query('SELECT count(*) AS n FROM "_prisma_migrations" WHERE finished_at IS NOT NULL')).rows[0].n)).toBe(61);
+ expect(Number((await pg.query('SELECT count(*) AS n FROM "_prisma_migrations" WHERE finished_at IS NOT NULL')).rows[0].n)).toBe(62);
  bytes=await makeLiveJpegFixture();
  // Reuse the fixture setup through immutable release; exercise installed migration 61.
  // Substitute generated test DB allowlist, actual JPEG bytes and the

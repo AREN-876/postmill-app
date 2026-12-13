@@ -1,3 +1,4 @@
+import { editorialRealImageScope, matchesEditorialRealImageBinding } from './editorial-real-image-scope';
 import { isDeepStrictEqual } from 'node:util';
 import { v5 as uuidv5 } from 'uuid';
 import { EditorialPrivateImageStore } from './editorial-private-image';
@@ -33,7 +34,9 @@ type Dependencies = {
 // transport. Read authority cannot cancel a send after its last check.
 export async function prepareEditorialPrivateReleasePhoto(identity:PrivateReleasePhotoIdentity,deps:Dependencies) {
   try {
-    if (identity.orgId!=='org-modes' || !POST.test(identity.publicationPostId) ||
+    const real = editorialRealImageScope();
+    if ((identity.orgId!=='org-modes' && identity.orgId!==real?.org_id) ||
+        deps.wire.orgId!==identity.orgId || !POST.test(identity.publicationPostId) ||
         !OCCURRENCE.test(identity.occurrenceId) || identity.attempt!==1) denied();
     const p=await deps.read(identity);
     if (!record(p) || p.publication_post_id!==identity.publicationPostId ||
@@ -58,6 +61,9 @@ export async function prepareEditorialPrivateReleasePhoto(identity:PrivateReleas
         typeof a.size_bytes!=='number' || !Number.isSafeInteger(a.size_bytes) ||
         a.size_bytes<4 || a.size_bytes>8*1024*1024 || m.size_bytes!==a.size_bytes ||
         typeof m.path!=='string' || !/^editorial-private:v1:[0-9a-f-]{36}\.jpg$/.test(m.path)) denied();
+    const fixture = identity.orgId==='org-modes' && typeof s.binding.integration_id==='string' && s.binding.integration_id.startsWith('mock-review-');
+    if (!fixture && (!matchesEditorialRealImageBinding(s.binding,p.request.channel_id,s.image_mode) ||
+        a.provider!=='openai' || a.model!=='gpt-image-2.6-flare')) denied();
     const request=p.request as EditorialLiveImageRequest;
     const nativePin=pin as EditorialLiveReviewPin;
     const check=deps.check ?? checkEditorialLivePreview;

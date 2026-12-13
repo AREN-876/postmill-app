@@ -518,7 +518,12 @@ export class MaxProvider extends SocialAbstract implements SocialProvider {
     }
     const chatId = this.chatId(id.startsWith('max:') ? id.slice(4) : id);
     const identity = Object.freeze({ ...context.identity });
-    if (identity.orgId !== 'org-modes' || chatId !== '-73052031470103' ||
+    const realOrgAllowed = process.env.EDITORIAL_TEST_REAL_IMAGE_ENABLED === 'true' &&
+      process.env.EDITORIAL_TEST_IMAGE_MODE === 'after_text_approval' &&
+      process.env.EDITORIAL_TEST_CHANNEL_ID === '4' &&
+      process.env.EDITORIAL_TEST_MAX_TARGET === 'max:-73052031470103' &&
+      identity.orgId === process.env.EDITORIAL_TEST_ORG_ID;
+    if ((identity.orgId !== 'org-modes' && !realOrgAllowed) || chatId !== '-73052031470103' ||
         identity.channelId !== chatId || identity.attempt !== 1 ||
         !/^[0-9a-f]{32}$/.test(identity.publicationPostId) ||
         identity.publicationPostId !== post.id ||

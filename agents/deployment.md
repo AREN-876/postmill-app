@@ -20,6 +20,11 @@ Operator runbook and baseline review: `docs/fork-image-updates.md`.
 - Keep default schema/migration mismatch refusal. Reviewed target hashes are a
   per-target acknowledgement after separately approved DB preparation, not a
   migration/status-check command. Image rollback never restores DB schema/data.
+- Editorial readiness and the upgrade/restore tests verify exact Prisma ledger
+  names and SQL checksums against reviewed source. The historical restore drill
+  uses the pinned 61-migration archive, then upgrades a separate restored copy
+  to PM62. The full database restore drill checks PM62 before and after restore
+  and preserves access control lists.
 - Preserve pending state for interrupted operations. Do not bypass drift checks
   for live mounts/environment/networks or the immutable image-ID comparison.
 - Checks: actionlint; bash -n for shell files; PYTHONDONTWRITEBYTECODE=1 python3

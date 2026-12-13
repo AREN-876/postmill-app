@@ -1,3 +1,4 @@
+import { editorialRealImageScope } from './editorial-real-image-scope';
 import { maxTarget } from './max-target';
 import type { EditorialScope, PreparedEditorialDraft } from './editorial-ingress';
 import { MaxOccurrences } from './max-occurrences';
@@ -134,8 +135,15 @@ export class PostsRepository {
         ${orgId}::text, ${postId}::text, ${task}::text,
         ${target}::text, ${actor}::text, ${JSON.stringify(command)}::jsonb
       ) AS result
+      WHERE NOT EXISTS (
+        SELECT 1 FROM "EditorialDraftReceipt" d JOIN "Post" p ON p.id=d."postId"
+        WHERE p.id=${postId}::text AND p."organizationId"=${orgId}::text AND p."editorialTaskId"=${task}::text
+          AND d.request->'scope'->>'image_mode'='after_text_approval'
+          AND NOT public.postmill_mock_image_review_scope_v1(d.request->'scope',${target}::text)
+          AND d.request->'scope' IS DISTINCT FROM ${JSON.stringify(editorialRealImageScope())}::jsonb
+      )
     `;
-    return row.result;
+    return row?.result ?? null;
   }
 
   // Internal only: caller must first authenticate the editor and verify private preview.
@@ -224,7 +232,7 @@ export class PostsRepository {
   async releaseLiveEditorialStory(org: string, pid: string, task: string, target: string,
     actor: string, command: {command_id:string;action:'queue';publish_at:string},
     state: unknown, pin: unknown, bytes: Buffer) {
-    if (org !== 'org-modes' || target !== 'max:-73052031470103' ||
+    if ((org !== 'org-modes' && org !== editorialRealImageScope()?.org_id) || target !== 'max:-73052031470103' ||
         command.action !== 'queue' || process.env.EDITORIAL_TEST_LIVE_IMAGE_RELEASE_ENABLED !== 'true' ||
         process.env.EDITORIAL_TEST_LIVE_IMAGE_RELEASE_WORKER_ENABLED !== '1' ||
         !Buffer.isBuffer(bytes) || bytes.length < 4 || bytes.length > 8388608)
@@ -237,11 +245,13 @@ export class PostsRepository {
         SELECT EXISTS (
           SELECT 1 FROM "Post" p JOIN "EditorialDraftReceipt" d ON d."postId"=p.id
           WHERE p.id=${pid} AND p."organizationId"=${org} AND p."editorialTaskId"=${task}
-            AND d.request->'scope'->>'profile_ref'='review-ci@v77'
-            AND d.request->'scope'->>'integration_id'='mock-review-image-automatic'
-            AND d.request->'scope'->>'campaign_id'='mock-image-crossdb'
-            AND d.request->'scope'->'is_test'='true'::jsonb
-            AND d.request->'scope'->>'image_mode'='automatic'
+            AND ((${org}::text='org-modes' AND d.request->'scope'->>'profile_ref'='review-ci@v77'
+              AND d.request->'scope'->>'integration_id'='mock-review-image-automatic'
+              AND d.request->'scope'->>'campaign_id'='mock-image-crossdb'
+              AND d.request->'scope'->'is_test'='true'::jsonb
+              AND d.request->'scope'->>'image_mode'='automatic')
+              OR (d.request->'scope'=${JSON.stringify(editorialRealImageScope())}::jsonb
+                AND public.postmill_real_test_image_scope_v1(d.request->'scope',${target}::text)))
         ) AS valid
       `;
       if (scope?.valid !== true) throw new Error('editorial_live_release_scope_mismatch');
@@ -363,9 +373,14 @@ export class PostsRepository {
         AND p."editorialTaskId" IS NOT NULL
         AND d.request->'scope'->>'org_id'=${orgId}::text
         AND d.request->'scope'->'is_test'='true'::jsonb
-        AND ((${allowLive}::boolean AND public.postmill_mock_image_review_scope_v1(d.request->'scope',${target}::text)
+        AND ((${allowLive}::boolean AND (public.postmill_mock_image_review_scope_v1(d.request->'scope',${target}::text)
+            OR (d.request->'scope'=${JSON.stringify(editorialRealImageScope())}::jsonb
+              AND public.postmill_real_test_image_scope_v1(d.request->'scope',${target}::text)))
             AND public.postmill_live_image_pin_v1(p.id,o.payload->'image') IS NOT NULL)
-          OR ((d.request->'scope'->>'image_mode'='disabled' OR (${allowMock}::boolean AND
+          OR ((d.request->'scope'->>'image_mode'='disabled'
+            OR (d.request->'scope'=${JSON.stringify(editorialRealImageScope())}::jsonb
+              AND public.postmill_real_test_image_scope_v1(d.request->'scope',${target}::text))
+            OR (${allowMock}::boolean AND
             public.postmill_mock_image_review_scope_v1(d.request->'scope',${target}::text)))
             AND NOT EXISTS(SELECT 1 FROM "EditorialImageImport" a JOIN "EditorialImageImportReceipt" b ON b."importId"=a.id
               WHERE a."postId"=p.id AND a.proof->'manifest'->0->>'mime'='image/jpeg')))
@@ -1015,7 +1030,7 @@ export class PostsRepository {
   async readEditorialLiveReleasePhoto(org: string, publication: string, occurrence: string,
     expected: { content: string; settings: string; integrationId: string; partsSha256: string },
     operation?: string) {
-    if (org !== 'org-modes' || !/^[0-9a-f]{32}$/.test(publication) ||
+    if ((org !== 'org-modes' && org !== editorialRealImageScope()?.org_id) || !/^[0-9a-f]{32}$/.test(publication) ||
         !/^max_[0-9a-f]{64}$/.test(occurrence) ||
         !/^[0-9a-f]{64}$/.test(expected.partsSha256) ||
         process.env.EDITORIAL_TEST_LIVE_IMAGE_RELEASE_WORKER_ENABLED !== '1') return null;
@@ -1036,10 +1051,12 @@ export class PostsRepository {
           WHERE p.id=${publication} AND p."organizationId"=${org}
             AND p.content=${expected.content} AND p.settings=${expected.settings}
             AND p.image='[]' AND p."integrationId"=${expected.integrationId}
-            AND d.request->'scope'->>'profile_ref'='review-ci@v77'
-            AND d.request->'scope'->>'integration_id'='mock-review-image-automatic'
-            AND d.request->'scope'->>'campaign_id'='mock-image-crossdb'
-            AND d.request->'scope'->'is_test'='true'::jsonb
+            AND ((${org}::text='org-modes' AND d.request->'scope'->>'profile_ref'='review-ci@v77'
+              AND d.request->'scope'->>'integration_id'='mock-review-image-automatic'
+              AND d.request->'scope'->>'campaign_id'='mock-image-crossdb'
+              AND d.request->'scope'->'is_test'='true'::jsonb)
+              OR (d.request->'scope'=${JSON.stringify(editorialRealImageScope())}::jsonb
+                AND public.postmill_real_test_image_scope_v1(d.request->'scope','max:-73052031470103')))
             AND (${operation === undefined}::boolean OR EXISTS (
               SELECT 1 FROM "MaxDeliveryAttempt" a
               WHERE a."occurrenceId"=${occurrence} AND a.number=1 AND a.state='STARTED'

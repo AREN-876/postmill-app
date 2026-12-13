@@ -13,7 +13,7 @@ let jpeg:Buffer;
 let sha:string;
 
 const state={seq:'0',rejected:false,final_approved:false,image_compatible:false,image_intent:'initial:1',image_mode:'automatic',text_status:'pending'};
-const ctx={scope:{org_id:org,channel_id:'12'},state,status:'idle',media:null};
+const ctx={scope:{org_id:org,channel_id:'12',integration_id:'mock-review-image-automatic'},state,status:'idle',media:null};
 const flags={publishable:false,dispatch_authorized:false};
 const posts={readLiveImageContext:vi.fn(),reserveLiveImageImport:vi.fn(),finishLiveImageImport:vi.fn()};
 const adapter={type:'LOCAL',writeBuffer:vi.fn(),readFileStream:vi.fn(),removeFile:vi.fn()};

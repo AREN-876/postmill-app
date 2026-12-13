@@ -1,10 +1,13 @@
 #!/usr/bin/env bash
-# CI ONLY: actual historic 44 Prisma migrations -> pg_dump/pg_restore -> 61.
+# CI ONLY: actual 44 -> restore -> 61, then restore 61 into a separate PM62 target.
 set -Eeuo pipefail
 OLD=9f867ba77472b8574d60407112e2caebf5304eb4
+BASELINE_61=e6ae8b1f74034d3ac8e4795a659c87fc705ddbe5
 REL=libraries/nestjs-libraries/src/database/prisma
+LEDGER=tools/deploy/editorial_migration_ledger.py
 DB_OLD=edx_upgrade_source_44
 DB_NEW=edx_upgrade_restored_44
+DB_TARGET=edx_upgrade_restored_61
 PGUSER=postmill-local
 
 if [[ "${GITHUB_ACTIONS:-}" != 'true' || "${EDX_44_51_CI:-}" != '1' ||
@@ -15,29 +18,39 @@ fi
 C="$PG_CI_CONTAINER"
 [[ "$(docker inspect "$C" --format '{{.Config.Image}}')" == 'postgres:17-alpine' ]]
 [[ "$(docker exec "$C" psql -X -w -U "$PGUSER" -Atq -d postmill-db-local -c 'SELECT current_database()')" == 'postmill-db-local' ]]
-for db in "$DB_OLD" "$DB_NEW"; do
+for db in "$DB_OLD" "$DB_NEW" "$DB_TARGET"; do
   [[ "$(docker exec "$C" psql -X -w -U "$PGUSER" -Atq -d postgres -c "SELECT count(*) FROM pg_database WHERE datname='$db'")" == '0' ]]
 done
 sql() {
   docker exec -i "$C" psql -X -w -U "$PGUSER" -v ON_ERROR_STOP=1 -Atq -d "$1"
 }
 git cat-file -e "$OLD^{commit}"
+git cat-file -e "$BASELINE_61^{commit}"
 ROOT=$(mktemp -d)
 trap 'rm -rf "$ROOT"' EXIT
-git archive "$OLD" "$REL/schema.prisma" "$REL/migrations" | tar -xf - -C "$ROOT"
-OLD_SCHEMA="$ROOT/$REL/schema.prisma"
-NEW_SCHEMA="$GITHUB_WORKSPACE/$REL/schema.prisma"
-[[ -f "$OLD_SCHEMA" && -f "$NEW_SCHEMA" ]]
-[[ "$(find "$ROOT/$REL/migrations" -name migration.sql | wc -l)" == '44' ]]
-[[ "$(find "$GITHUB_WORKSPACE/$REL/migrations" -name migration.sql | wc -l)" == '61' ]]
-[[ -f "$ROOT/$REL/migrations/20261114090000_max_target_binding/migration.sql" ]]
-[[ ! -d "$ROOT/$REL/migrations/20261119120000_editorial_draft_fence" ]]
-[[ -f "$GITHUB_WORKSPACE/$REL/migrations/20261120130000_editorial_human_review/migration.sql" ]]
+mkdir "$ROOT/44" "$ROOT/61"
+git archive "$OLD" "$REL/schema.prisma" "$REL/migrations" | tar -xf - -C "$ROOT/44"
+git archive "$BASELINE_61" "$REL/schema.prisma" "$REL/migrations" | tar -xf - -C "$ROOT/61"
+OLD_SCHEMA="$ROOT/44/$REL/schema.prisma"
+NEW_SCHEMA="$ROOT/61/$REL/schema.prisma"
+TARGET_SCHEMA="$GITHUB_WORKSPACE/$REL/schema.prisma"
+[[ -f "$OLD_SCHEMA" && -f "$NEW_SCHEMA" && -f "$TARGET_SCHEMA" ]]
+[[ "$(find "${OLD_SCHEMA%/*}/migrations" -name migration.sql | wc -l)" == '44' ]]
+[[ "$(find "${NEW_SCHEMA%/*}/migrations" -name migration.sql | wc -l)" == '61' ]]
+[[ "$(find "${TARGET_SCHEMA%/*}/migrations" -name migration.sql | wc -l)" == '62' ]]
+[[ -f "${OLD_SCHEMA%/*}/migrations/20261114090000_max_target_binding/migration.sql" ]]
+[[ ! -d "${OLD_SCHEMA%/*}/migrations/20261119120000_editorial_draft_fence" ]]
+[[ -f "${NEW_SCHEMA%/*}/migrations/20261120130000_editorial_human_review/migration.sql" ]]
+ledger_query=$(python3 -B "$LEDGER" --query)
+check_ledger() {
+  sql "$1" <<< "$ledger_query" | python3 -B "$LEDGER" --exact "$2" --root "${3%/*}/migrations"
+}
 
 # Only isolated disposable DBs are created. Both migration sets are real.
 docker exec "$C" createdb -U "$PGUSER" "$DB_OLD"
 export DATABASE_URL="postgresql://postmill-local:postmill-local-pwd@127.0.0.1:5432/$DB_OLD"
 npx --yes prisma@6.5.0 migrate deploy --schema "$OLD_SCHEMA"
+check_ledger "$DB_OLD" 44 "$OLD_SCHEMA"
 [[ "$(sql "$DB_OLD" <<'SQL'
 SELECT count(*) FILTER(WHERE finished_at IS NOT NULL)::text||'|'||
        count(*) FILTER(WHERE finished_at IS NULL AND rolled_back_at IS NULL)::text
@@ -77,6 +90,7 @@ docker exec "$C" pg_restore --list /tmp/edx-44-ci.dump >/dev/null
 docker exec "$C" createdb -U "$PGUSER" "$DB_NEW"
 docker exec "$C" pg_restore -U "$PGUSER" --exit-on-error \
   --no-owner --no-acl -d "$DB_NEW" /tmp/edx-44-ci.dump
+check_ledger "$DB_NEW" 44 "$OLD_SCHEMA"
 [[ "$(sql "$DB_NEW" <<'SQL'
 SELECT count(*) FROM "_prisma_migrations" WHERE finished_at IS NOT NULL;
 SQL
@@ -91,6 +105,7 @@ SQL
 # Strict upgrade, WITHOUT db push, auto-baseline or reset.
 export DATABASE_URL="postgresql://postmill-local:postmill-local-pwd@127.0.0.1:5432/$DB_NEW"
 npx --yes prisma@6.5.0 migrate deploy --schema "$NEW_SCHEMA"
+check_ledger "$DB_NEW" 61 "$NEW_SCHEMA"
 sql "$DB_NEW" <<'SQL'
 DO $ci$
 DECLARE want text[]:=ARRAY[
@@ -184,3 +199,47 @@ sql "$DB_NEW" < tools/db/editorial-live-image-full-assertions.sql
 npx --yes prisma@6.5.0 migrate diff --from-url "$DATABASE_URL" \
   --to-schema-datamodel "$NEW_SCHEMA" --exit-code
 echo 'POSTMILL_44_TO_61_ISOLATED_DRILL_OK'
+
+# Keep the verified 61 database for rollback evidence. Upgrade only its
+# separately restored clone. Preserve all ACLs in the second dump.
+docker exec "$C" pg_dump -U "$PGUSER" -Fc --no-owner \
+  -f /tmp/edx-61-ci.dump "$DB_NEW"
+docker exec "$C" pg_restore --list /tmp/edx-61-ci.dump >/dev/null
+docker exec "$C" createdb -U "$PGUSER" "$DB_TARGET"
+docker exec "$C" pg_restore -U "$PGUSER" --exit-on-error \
+  --no-owner -d "$DB_TARGET" /tmp/edx-61-ci.dump
+check_ledger "$DB_TARGET" 61 "$NEW_SCHEMA"
+
+disabled_draft() {
+  sql "$1" <<'SQL'
+SELECT postmill_read_editorial_draft_v1(request->'scope',request->>'task_id','edx-ci-target-44')
+FROM "EditorialDraftReceipt" WHERE request->>'task_id'='804';
+SQL
+}
+before=$(disabled_draft "$DB_NEW")
+[[ -n "$before" && "$(disabled_draft "$DB_TARGET")" == "$before" ]]
+
+export DATABASE_URL="postgresql://postmill-local:postmill-local-pwd@127.0.0.1:5432/$DB_TARGET"
+npx --yes prisma@6.5.0 migrate deploy --schema "$TARGET_SCHEMA"
+check_ledger "$DB_TARGET" 62 "$TARGET_SCHEMA"
+sql "$DB_TARGET" < tools/db/editorial-pm62-schema-assertions.sql
+[[ "$(disabled_draft "$DB_TARGET")" == "$before" ]]
+sql "$DB_TARGET" <<'SQL'
+DO $test$
+DECLARE prepared jsonb; replay jsonb; current_draft jsonb;
+BEGIN
+ SELECT request INTO STRICT prepared FROM "EditorialDraftReceipt" WHERE request->>'task_id'='804';
+ replay:=postmill_exchange_create_v1(prepared,'edx-ci-target-44');
+ current_draft:=postmill_read_editorial_draft_v1(prepared->'scope','804','edx-ci-target-44');
+ IF replay->'created' IS DISTINCT FROM 'false'::jsonb
+    OR replay->'receipt' IS DISTINCT FROM current_draft->'receipt'
+    OR current_draft->'receipt'->>'image_mode' IS DISTINCT FROM 'disabled'
+    OR (SELECT count(*) FROM "EditorialDraftReceipt")<>1
+ THEN RAISE EXCEPTION 'PM62_DISABLED_DRAFT_COMPATIBILITY_MISMATCH'; END IF;
+END $test$;
+SQL
+check_ledger "$DB_NEW" 61 "$NEW_SCHEMA"
+[[ "$(disabled_draft "$DB_NEW")" == "$before" ]]
+npx --yes prisma@6.5.0 migrate diff --from-url "$DATABASE_URL" \
+  --to-schema-datamodel "$TARGET_SCHEMA" --exit-code
+echo 'POSTMILL_61_TO_62_ISOLATED_DRILL_OK'

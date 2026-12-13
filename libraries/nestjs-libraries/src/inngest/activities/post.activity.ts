@@ -1,3 +1,4 @@
+import { editorialRealImageScope } from '@postmill-ai/nestjs-libraries/database/prisma/posts/editorial-real-image-scope';
 import { createHash } from 'node:crypto';
 import { readFileSync } from 'node:fs';
 import { MaxProvider } from '@postmill-ai/provider-max';
@@ -525,10 +526,11 @@ export class PostActivity {
 
   private editorialLiveWorkerEnabled(integration: Integration): boolean {
     const env=process.env;
-    return integration.organizationId==='org-modes' &&
-      integration.id==='mock-review-image-automatic' &&
+    const real = editorialRealImageScope(env);
+    return ((integration.organizationId==='org-modes' && integration.id==='mock-review-image-automatic') ||
+      (real !== null && integration.organizationId===real.org_id && integration.id===real.integration_id)) &&
       integration.internalId==='max:-73052031470103' && integration.providerIdentifier==='max' &&
-      env.EDITORIAL_TEST_SESSION_ENABLED==='true' && env.EDITORIAL_TEST_ORG_ID==='org-modes' &&
+      env.EDITORIAL_TEST_SESSION_ENABLED==='true' && env.EDITORIAL_TEST_ORG_ID===integration.organizationId &&
       env.EDITORIAL_TEST_MAX_TARGET==='max:-73052031470103' &&
       env.EDITORIAL_TEST_RELEASE_ENABLED==='true' &&
       env.EDITORIAL_TEST_LIVE_IMAGE_IMPORT_ENABLED==='true' &&

@@ -1,3 +1,4 @@
+import { matchesEditorialRealImageBinding } from '@postmill-ai/nestjs-libraries/database/prisma/posts/editorial-real-image-scope';
 import { ForbiddenException, HttpException, Inject, Injectable, NotFoundException, Optional } from '@nestjs/common';
 import { PostsRepository } from '@postmill-ai/nestjs-libraries/database/prisma/posts/posts.repository';
 import { RolesService } from '@postmill-ai/nestjs-libraries/database/prisma/roles/roles.service';
@@ -122,6 +123,13 @@ export class EditorialHumanReviewService {
     // Capability only, not proof of a current grant. Actual bytes still
     // require the independent signed preview check on every explicit request.
     if (this.liveImages && isRecord(result) &&
+        (!isRecord(result.receipt) || result.receipt.image_mode !== 'after_text_approval' ||
+          (isRecord(result.receipt.binding) && matchesEditorialRealImageBinding(
+            { ...result.receipt.binding, campaign_id: result.receipt.campaign_id },
+            String(result.receipt.channel_id), result.receipt.image_mode)) ||
+          (orgId === 'org-modes' && isRecord(result.receipt.binding) &&
+            typeof result.receipt.binding.integration_id === 'string' &&
+            result.receipt.binding.integration_id.startsWith('mock-review-'))) &&
         liveImagePreviewEnabled(orgId,cfg.targetInternalId) &&
         !mockImageImportEnabled(orgId,cfg.targetInternalId)) {
       return {...result,live_image_preview_enabled:true,
